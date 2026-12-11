@@ -292,7 +292,7 @@ not have carries a null percent and is omitted rather than reported as full.
 | --- | --- |
 | `claude` | from the `limits` array (see above) |
 | `codex` | `primary-window`, `secondary-window` |
-| `antigravity` | `pro-models`, `flash-models`, `thinking-models`, `other-models` |
+| `antigravity` | `pro-models`, `flash-models`, `thinking-models`, `other-models`, `seven-day` ("7d Weekly") |
 | `github-copilot` | `premium-requests` |
 | `xai` | `seven-day` ("7d Weekly") |
 | `meta` | `usage-window`, `seven-day` ("7d Weekly") |
@@ -522,6 +522,7 @@ Leave `advanced` empty unless a URL, secret source, or cache TTL must differ:
 | `capabilities_ttl_seconds` | `300` |
 | `last_good_max_age_seconds` | `86400` (how long a last good quota read is served while reads fail; negative turns it off) |
 | `xai_client_version` | `1.0.13` (sent as `x-grok-client-version`) |
+| `antigravity_user_agent` | `antigravity/cli/1.5.29` (sent as `User-Agent` on `retrieveUserQuotaSummary`) |
 | `pace_lookback_minutes` | `60` (quota history the burn rate is fitted over) |
 | `pace_min_minutes` | `15` (shortest history a `pace` is published for; capped at the lookback) |
 | `aliases` | built-in family aliases; adds, overrides, or (with `""`) disables one |

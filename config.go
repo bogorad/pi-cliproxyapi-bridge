@@ -59,6 +59,12 @@ type advancedConfig struct {
 	// raise it without a new release.
 	XAIClientVersion string `json:"xai_client_version"`
 
+	// AntigravityUserAgent is sent as User-Agent on Antigravity's
+	// retrieveUserQuotaSummary read. Google gates first-party Gemini weekly
+	// buckets behind an antigravity/cli/<ver> (or antigravity/hub/<ver>)
+	// client version, so a deployment can raise it without a new release.
+	AntigravityUserAgent string `json:"antigravity_user_agent"`
+
 	// PaceLookbackMinutes is how much quota history the burn rate is fitted
 	// over. PaceMinMinutes is the shortest history a pace is published for;
 	// right after a reset the estimate is mostly noise.
@@ -169,6 +175,7 @@ func defaultAdvanced() advancedConfig {
 		CapabilitiesTTLSeconds: 300,
 		LastGoodMaxAgeSeconds:  defaultLastGoodMaxAgeSeconds,
 		XAIClientVersion:       "1.0.13",
+		AntigravityUserAgent:   "antigravity/cli/1.5.29",
 		PaceLookbackMinutes:    60,
 		PaceMinMinutes:         15,
 		ProviderPreference:     []string{"claude", "codex"},
@@ -252,6 +259,10 @@ func parseConfig(raw []byte) (pluginConfig, error) {
 	adv.XAIClientVersion = strings.TrimSpace(adv.XAIClientVersion)
 	if adv.XAIClientVersion == "" {
 		adv.XAIClientVersion = fallback.XAIClientVersion
+	}
+	adv.AntigravityUserAgent = strings.TrimSpace(adv.AntigravityUserAgent)
+	if adv.AntigravityUserAgent == "" {
+		adv.AntigravityUserAgent = fallback.AntigravityUserAgent
 	}
 	if adv.PaceLookbackMinutes <= 0 {
 		adv.PaceLookbackMinutes = fallback.PaceLookbackMinutes

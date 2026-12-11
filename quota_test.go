@@ -842,8 +842,8 @@ func TestFetchAntigravityQuotaAppendsWeeklySummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetchAntigravityQuota: %v", err)
 	}
-	if sawSummaryUA != antigravitySummaryUserAgent {
-		t.Fatalf("summary User-Agent = %q, want %q", sawSummaryUA, antigravitySummaryUserAgent)
+	if sawSummaryUA != defaultAntigravityUserAgent {
+		t.Fatalf("summary User-Agent = %q, want %q", sawSummaryUA, defaultAntigravityUserAgent)
 	}
 	if sawSummaryBody != `{"project":"proj-123"}` {
 		t.Fatalf("summary body = %q, want project payload", sawSummaryBody)
@@ -856,5 +856,52 @@ func TestFetchAntigravityQuotaAppendsWeeklySummary(t *testing.T) {
 	}
 	if groups[1].RemainingFraction != 0.65 {
 		t.Fatalf("seven-day remainingFraction = %v, want 0.65", groups[1].RemainingFraction)
+	}
+}
+
+func TestAntigravityUserAgentIsConfigurable(t *testing.T) {
+	var sawUA string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req apiCallRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode api-call: %v", err)
+		}
+		if req.URL == "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary" {
+			sawUA = req.Header["User-Agent"]
+			_ = json.NewEncoder(w).Encode(apiCallResponse{
+				StatusCode: http.StatusOK,
+				Body:       `{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.7}]}]}`,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(apiCallResponse{
+			StatusCode: http.StatusOK,
+			Body:       `{"models":{}}`,
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	t.Setenv("PI_BRIDGE_TEST_MANAGEMENT_KEY", "test-key")
+	adv, err := json.Marshal(map[string]any{
+		"management_url":         server.URL + "/v0/management",
+		"management_key_env":     "PI_BRIDGE_TEST_MANAGEMENT_KEY",
+		"antigravity_user_agent": " antigravity/cli/2.0.0 ",
+	})
+	if err != nil {
+		t.Fatalf("marshal advanced: %v", err)
+	}
+	rawCfg, err := json.Marshal(map[string]string{"advanced": string(adv)})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	cfg, err := parseConfig(rawCfg)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	if _, err := fetchAntigravityQuota(context.Background(), cfg, authFile{AuthIndex: "ag-1", Provider: "antigravity"}); err != nil {
+		t.Fatalf("fetchAntigravityQuota: %v", err)
+	}
+	if sawUA != "antigravity/cli/2.0.0" {
+		t.Fatalf("User-Agent = %q, want antigravity/cli/2.0.0", sawUA)
 	}
 }

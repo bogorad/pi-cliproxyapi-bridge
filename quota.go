@@ -622,13 +622,7 @@ func fetchXAIQuota(ctx context.Context, cfg pluginConfig, authIndex string) ([]q
 
 // ---- Antigravity ----
 
-const (
-	// antigravitySummaryUserAgent identifies a modern Antigravity CLI client.
-	// Legacy user-agents (such as antigravity/1.11.5) cause
-	// retrieveUserQuotaSummary to omit first-party Gemini weekly/5h buckets and
-	// return only third-party (3p) buckets.
-	antigravitySummaryUserAgent = "antigravity/cli/1.5.29 (aidev_client; os_type=linux; arch=arm64; cl=1010700967; auth_method=consumer)"
-)
+const defaultAntigravityUserAgent = "antigravity/cli/1.5.29"
 
 type antigravityBucket struct {
 	ModelID           string  `json:"modelId"`
@@ -689,6 +683,7 @@ func fetchAntigravityWeeklySummary(ctx context.Context, cfg pluginConfig, authIn
 		}
 		data = string(body)
 	}
+	ua := firstNonEmpty(strings.TrimSpace(cfg.advanced.AntigravityUserAgent), defaultAntigravityUserAgent)
 	resp, err := cfg.managementAPICall(ctx, apiCallRequest{
 		AuthIndex: authIndex,
 		Method:    http.MethodPost,
@@ -696,7 +691,7 @@ func fetchAntigravityWeeklySummary(ctx context.Context, cfg pluginConfig, authIn
 		Header: map[string]string{
 			"Authorization": "Bearer $TOKEN$",
 			"Content-Type":  "application/json",
-			"User-Agent":    antigravitySummaryUserAgent,
+			"User-Agent":    ua,
 		},
 		Data: data,
 	})
