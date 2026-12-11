@@ -296,6 +296,7 @@ not have carries a null percent and is omitted rather than reported as full.
 | `github-copilot` | `premium-requests` |
 | `xai` | `seven-day` ("7d Weekly") |
 | `meta` | `usage-window`, `seven-day` ("7d Weekly") |
+| `opencode-go` | `rolling-window`, `seven-day` ("7d Weekly"), `monthly` ("Monthly") |
 
 Other providers are listed with `supported: false` and in
 `unsupportedProviders`.
@@ -367,6 +368,22 @@ logged, cached, stored, put in an error, or returned. The reply also carries
 is not documented. It is not known whether a call can rotate the minted
 `api_key`. The usage TTL applies to the whole document, so Meta is read as
 often as the other providers (`usage_ttl_seconds`, default `120`).
+
+### OpenCode Go quota
+
+Enabled `openai-compatibility` entries targeting `https://opencode.ai/inference/go/...`
+or `https://opencode.ai/zen/go/...` are discovered from
+`GET /v0/management/openai-compatibility` (without reading raw `api-key`
+fields). Each key entry with an `auth-index` is polled through
+`POST /v0/management/api-call` against `https://opencode.ai/inference/go/v1/usage`
+with `Authorization: Bearer $TOKEN$`, so CLIProxyAPI resolves the key and
+applies any per-key `proxy-url`.
+
+- Reports `rolling-window`, `seven-day`, and `monthly` groups with
+  `remainingFraction = 1 - percent/100` and RFC 3339 `resetTime`.
+- Any window with status `rate-limited` reports `remainingFraction = 0`.
+- `monthly` requires a whole number `0..100`; missing or invalid values fail
+  the account read and trigger the last-good fallback rather than reporting full.
 
 ### When a provider changes shape
 

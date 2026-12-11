@@ -233,6 +233,36 @@ func (c pluginConfig) fetchAuthFiles(ctx context.Context) ([]authFile, error) {
 	return resp.Files, nil
 }
 
+type openAICompatResponse struct {
+	Providers []openAICompatProvider `json:"openai-compatibility"`
+}
+
+type openAICompatProvider struct {
+	Name          string                 `json:"name"`
+	Prefix        string                 `json:"prefix"`
+	BaseURL       string                 `json:"base-url"`
+	Disabled      bool                   `json:"disabled"`
+	APIKeyEntries []openAICompatKeyEntry `json:"api-key-entries"`
+}
+
+type openAICompatKeyEntry struct {
+	AuthIndex string `json:"auth-index"`
+	ProxyURL  string `json:"proxy-url"`
+	// api-key is intentionally omitted so raw provider keys never enter plugin memory.
+}
+
+func (c pluginConfig) fetchOpenAICompatibility(ctx context.Context) ([]openAICompatProvider, error) {
+	key := c.managementKey()
+	if key == "" {
+		return nil, fmt.Errorf("management key is not configured")
+	}
+	var resp openAICompatResponse
+	if err := getJSON(ctx, c.advanced.ManagementURL+"/openai-compatibility", key, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Providers, nil
+}
+
 // apiCallRequest is the fixed management passthrough shape. The plugin only
 // ever issues provider quota reads through it; it is never driven by client input.
 type apiCallRequest struct {

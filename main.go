@@ -74,7 +74,7 @@ import (
 
 const (
 	pluginName    = "pi-bridge"
-	pluginVersion = "0.11.0"
+	pluginVersion = "0.12.0"
 
 	// pluginSchemaVersion is pinned rather than taken from the SDK, so an SDK
 	// bump never silently changes how the host talks to the plugin. 6 is the
@@ -384,7 +384,10 @@ func pluginRegistration() registration {
 			GitHubRepository: "https://github.com/abix5/pi-cliproxyapi",
 			ConfigFields:     fields,
 		},
-		Capabilities: registrationCapabilities{UsagePlugin: true, ManagementAPI: true, ModelRouter: true},
+		// ModelRouter stays off on this deploy branch: pi-bridge stays a
+		// read-only reporter (ADR-028) and avoids intercepting inference
+		// request bodies while server.max-request-body-bytes is unset.
+		Capabilities: registrationCapabilities{UsagePlugin: true, ManagementAPI: true, ModelRouter: false},
 	}
 }
 

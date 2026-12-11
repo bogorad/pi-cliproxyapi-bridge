@@ -109,7 +109,7 @@ type quotaModel struct {
 // of being silently dropped.
 func providerSupported(provider string) bool {
 	switch normalizeProvider(provider) {
-	case "claude", "codex", "antigravity", "github-copilot", "xai", "meta":
+	case "claude", "codex", "antigravity", "github-copilot", "xai", "meta", "opencode-go":
 		return true
 	default:
 		return false
@@ -243,6 +243,7 @@ func buildUsageWith(ctx context.Context, cfg pluginConfig, store *lastGoodStore,
 		}
 		doc.Accounts = append(doc.Accounts, account)
 	}
+	doc.Accounts = append(doc.Accounts, collectOpenCodeGoAccounts(ctx, cfg, store, now, maxAge, present, &routing)...)
 	store.prune(present, now, maxAge)
 
 	for provider := range unsupported {

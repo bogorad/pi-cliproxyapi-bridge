@@ -165,9 +165,9 @@ func TestModelRouteMethodClaimsOnlyAliases(t *testing.T) {
 	}
 }
 
-func TestRegistrationDeclaresModelRouter(t *testing.T) {
-	if !pluginRegistration().Capabilities.ModelRouter {
-		t.Fatal("registration does not declare model_router; aliases would never be routed")
+func TestRegistrationKeepsReadOnlyWithoutModelRouter(t *testing.T) {
+	if pluginRegistration().Capabilities.ModelRouter {
+		t.Fatal("deploy build must keep model_router disabled (read-only reporter)")
 	}
 }
 
