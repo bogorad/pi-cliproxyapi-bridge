@@ -622,26 +622,157 @@ func fetchXAIQuota(ctx context.Context, cfg pluginConfig, authIndex string) ([]q
 
 // ---- Antigravity ----
 
+const (
+	// antigravitySummaryUserAgent identifies a modern Antigravity CLI client.
+	// Legacy user-agents (such as antigravity/1.11.5) cause
+	// retrieveUserQuotaSummary to omit first-party Gemini weekly/5h buckets and
+	// return only third-party (3p) buckets.
+	antigravitySummaryUserAgent = "antigravity/cli/1.5.29 (aidev_client; os_type=linux; arch=arm64; cl=1010700967; auth_method=consumer)"
+)
+
 type antigravityBucket struct {
 	ModelID           string  `json:"modelId"`
 	RemainingFraction float64 `json:"remainingFraction"`
 	ResetTime         string  `json:"resetTime"`
 }
 
-// fetchAntigravityQuota reads per-model quota. The model catalogue is the
-// authoritative source because it reports every model the account can use; the
+type antigravitySummaryBucket struct {
+	BucketID          string   `json:"bucketId"`
+	DisplayName       string   `json:"displayName"`
+	Window            string   `json:"window"`
+	ResetTime         string   `json:"resetTime"`
+	RemainingFraction *float64 `json:"remainingFraction"`
+}
+
+type antigravitySummaryGroup struct {
+	DisplayName string                     `json:"displayName"`
+	Buckets     []antigravitySummaryBucket `json:"buckets"`
+}
+
+type antigravitySummaryPayload struct {
+	Groups []antigravitySummaryGroup `json:"groups"`
+}
+
+// fetchAntigravityQuota reads per-model 5-hour quota plus the weekly quota
+// summary. The model catalogue is the authoritative source for per-model
+// windows because it reports every model the account can use; the
 // project-scoped endpoint covers only provisioned buckets and is the fallback.
+// The weekly summary comes from retrieveUserQuotaSummary and is appended as a
+// "seven-day" group so callers tracking weekly capacity (e.g. tmux status
+// bridges) do not confuse the 5-hour rolling window with the weekly allowance.
 func fetchAntigravityQuota(ctx context.Context, cfg pluginConfig, file authFile) ([]quotaGroup, error) {
 	groups, err := fetchAntigravityModelQuota(ctx, cfg, file.AuthIndex)
-	if err == nil && len(groups) > 0 {
-		return groups, nil
+	if err != nil || len(groups) == 0 {
+		if projectID := strings.TrimSpace(file.ProjectID); projectID != "" {
+			if fallback, errProject := fetchAntigravityProjectQuota(ctx, cfg, file.AuthIndex, projectID); errProject == nil && len(fallback) > 0 {
+				groups, err = fallback, nil
+			}
+		}
 	}
-	if projectID := strings.TrimSpace(file.ProjectID); projectID != "" {
-		if fallback, errProject := fetchAntigravityProjectQuota(ctx, cfg, file.AuthIndex, projectID); errProject == nil && len(fallback) > 0 {
-			return fallback, nil
+
+	weekly, summaryErr := fetchAntigravityWeeklySummary(ctx, cfg, file.AuthIndex, strings.TrimSpace(file.ProjectID))
+	if summaryErr == nil && weekly != nil {
+		groups = append(groups, *weekly)
+		if err != nil {
+			err = nil
 		}
 	}
 	return groups, err
+}
+
+func fetchAntigravityWeeklySummary(ctx context.Context, cfg pluginConfig, authIndex, projectID string) (*quotaGroup, error) {
+	data := "{}"
+	if projectID != "" {
+		body, err := json.Marshal(map[string]string{"project": projectID})
+		if err != nil {
+			return nil, err
+		}
+		data = string(body)
+	}
+	resp, err := cfg.managementAPICall(ctx, apiCallRequest{
+		AuthIndex: authIndex,
+		Method:    http.MethodPost,
+		URL:       "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+		Header: map[string]string{
+			"Authorization": "Bearer $TOKEN$",
+			"Content-Type":  "application/json",
+			"User-Agent":    antigravitySummaryUserAgent,
+		},
+		Data: data,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, providerFailure(resp.StatusCode)
+	}
+
+	var payload antigravitySummaryPayload
+	if err := json.Unmarshal([]byte(resp.Body), &payload); err != nil {
+		return nil, err
+	}
+	group, ok := antigravityWeeklyGroup(payload)
+	if !ok {
+		return nil, fmt.Errorf("no Antigravity weekly quota reported")
+	}
+	return &group, nil
+}
+
+// antigravityWeeklyGroup folds all weekly buckets from retrieveUserQuotaSummary
+// (such as gemini-weekly and 3p-weekly) into one "seven-day" group whose
+// remainingFraction is the lowest weekly bucket remaining. Individual weekly
+// buckets are preserved in Models.
+func antigravityWeeklyGroup(payload antigravitySummaryPayload) (quotaGroup, bool) {
+	var models []quotaModel
+	lowest := 1.0
+	resetTime := ""
+
+	for _, grp := range payload.Groups {
+		for _, bucket := range grp.Buckets {
+			window := strings.ToLower(strings.TrimSpace(bucket.Window))
+			bucketID := strings.TrimSpace(bucket.BucketID)
+			if window != "weekly" && !(window == "" && strings.HasSuffix(strings.ToLower(bucketID), "-weekly")) {
+				continue
+			}
+
+			reset := strings.TrimSpace(bucket.ResetTime)
+			var remaining float64
+			if bucket.RemainingFraction != nil {
+				remaining = clampFraction(*bucket.RemainingFraction)
+			} else if reset != "" {
+				// Proto3 JSON omits zero-valued remainingFraction when a bucket is exhausted.
+				remaining = 0
+			} else {
+				continue
+			}
+
+			id := firstNonEmpty(bucketID, strings.ToLower(strings.ReplaceAll(strings.TrimSpace(grp.DisplayName), " ", "-")))
+			display := firstNonEmpty(strings.TrimSpace(grp.DisplayName), strings.TrimSpace(bucket.DisplayName), id)
+			models = append(models, quotaModel{
+				ID:                id,
+				DisplayName:       display,
+				RemainingFraction: remaining,
+				ResetTime:         reset,
+			})
+			if len(models) == 1 || remaining < lowest {
+				lowest = remaining
+				resetTime = reset
+			} else if remaining == lowest && reset != "" && (resetTime == "" || reset < resetTime) {
+				resetTime = reset
+			}
+		}
+	}
+
+	if len(models) == 0 {
+		return quotaGroup{}, false
+	}
+	return quotaGroup{
+		ID:                "seven-day",
+		Label:             "7d Weekly",
+		RemainingFraction: lowest,
+		ResetTime:         resetTime,
+		Models:            models,
+	}, true
 }
 
 func fetchAntigravityProjectQuota(ctx context.Context, cfg pluginConfig, authIndex, projectID string) ([]quotaGroup, error) {
