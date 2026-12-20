@@ -38,7 +38,8 @@ func temporaryQuotaFailure(err error) bool {
 // The host can reuse a file name or an auth index after a login changes.
 // Require an account identity as well. This key never goes into a response.
 type quotaIdentity struct {
-	provider, index, id, name, email, account string
+	provider, index, id, name, email, scope string
+	account                                 keyDigest
 }
 
 func identityForQuota(provider string, file authFile) quotaIdentity {
@@ -47,7 +48,22 @@ func identityForQuota(provider string, file authFile) quotaIdentity {
 	if index == "" || (email == "" && (account == "" || account == file.Name || account == file.ID || account == index)) {
 		return quotaIdentity{}
 	}
-	return quotaIdentity{provider, index, file.ID, file.Name, email, account}
+	key := quotaIdentity{
+		provider: provider, index: index, id: file.ID, name: file.Name,
+		email: email, account: digestKey(account),
+	}
+	switch provider {
+	case "antigravity":
+		key.scope = strings.TrimSpace(file.ProjectID)
+	case "codex":
+		if file.IDToken != nil {
+			if file.IDToken.invalid {
+				return quotaIdentity{}
+			}
+			key.scope = strings.TrimSpace(file.IDToken.AccountID)
+		}
+	}
+	return key
 }
 
 // One observation per base read. Only a completed refresh can commit it.
@@ -55,11 +71,27 @@ type quotaObservation struct {
 	key       quotaIdentity
 	at        time.Time
 	temporary bool
+	missing   bool
 }
 
 type lastGoodQuota struct {
 	Groups     []quotaGroup `json:"groups"`
 	ObservedAt time.Time    `json:"observedAt"`
+}
+
+// An expired reading supersedes the older one. A placeholder does not.
+func (q lastGoodQuota) hasReading() bool {
+	for _, group := range q.Groups {
+		if len(group.Models) == 0 {
+			return true
+		}
+		for _, model := range group.Models {
+			if !model.unconfirmed {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // These groups come straight from the base read, before any v2 enrichment.
@@ -71,7 +103,28 @@ func (q lastGoodQuota) visible(now time.Time, maxAge time.Duration) *lastGoodQuo
 	}
 	out := &lastGoodQuota{ObservedAt: q.ObservedAt}
 	for _, group := range q.Groups {
-		if group.ResetTime != "" && !parseResetTime(group.ResetTime).After(now) {
+		if len(group.Models) > 0 {
+			// A family can have several independent reset instants. Its
+			// original aggregate may have expired before the other models.
+			models := group.Models
+			group.Models = nil
+			group.RemainingFraction, group.ResetTime = 1, ""
+			var earliest time.Time
+			for _, model := range models {
+				reset := parseResetTime(model.ResetTime)
+				if model.unconfirmed || (model.ResetTime != "" && !reset.After(now)) {
+					continue
+				}
+				group.Models = append(group.Models, model)
+				group.RemainingFraction = min(group.RemainingFraction, model.RemainingFraction)
+				if !reset.IsZero() && (earliest.IsZero() || reset.Before(earliest)) {
+					earliest, group.ResetTime = reset, model.ResetTime
+				}
+			}
+			if len(group.Models) == 0 {
+				continue
+			}
+		} else if group.ResetTime != "" && !parseResetTime(group.ResetTime).After(now) {
 			continue
 		}
 		group.Pace = nil
@@ -106,22 +159,35 @@ func (s *lastGoodStore) update(accounts []usageAccount, now time.Time, maxAge ti
 	var history map[int]lastGoodQuota
 	for i, a := range accounts {
 		read := a.observation
-		if a.Disabled || read.key.index == "" || counts[read.key.index] != 1 {
+		if a.Disabled || strings.EqualFold(strings.TrimSpace(a.Status), "disabled") ||
+			read.key.index == "" || counts[read.key.index] != 1 {
 			continue
 		}
 		if !read.at.IsZero() && len(a.Groups) != 0 {
-			next[read.key] = lastGoodQuota{Groups: a.Groups, ObservedAt: read.at.UTC()}
+			current := lastGoodQuota{Groups: a.Groups, ObservedAt: read.at.UTC()}
+			if confirmed := current.visible(now, maxAge); confirmed != nil {
+				next[read.key] = *confirmed
+				continue
+			}
+			read.missing = !current.hasReading()
+		}
+		// An empty success neither proves exhaustion nor qualifies for
+		// fallback. Keep the prior timestamp for the next temporary error.
+		if !read.temporary && !read.missing {
 			continue
 		}
-		if read.temporary {
-			if prior := s.entries[read.key].visible(now, maxAge); prior != nil {
-				next[read.key] = *prior
-				if history == nil {
-					history = make(map[int]lastGoodQuota)
-				}
-				history[i] = *prior
-			}
+		prior := s.entries[read.key].visible(now, maxAge)
+		if prior == nil {
+			continue
 		}
+		next[read.key] = *prior
+		if !read.temporary {
+			continue
+		}
+		if history == nil {
+			history = make(map[int]lastGoodQuota)
+		}
+		history[i] = *prior
 	}
 	s.entries = next
 	return history

@@ -271,6 +271,16 @@ func TestUsageV2PublishesRoutingAndV1IsUnchanged(t *testing.T) {
 	}
 }
 
+func TestCodexWorkspaceAndPlanShareMetadata(t *testing.T) {
+	var file authFile
+	if err := json.Unmarshal([]byte(`{"auth_index":"i","email":"a@example.org","id_token":{"plan_type":" Pro ","chatgpt_account_id":"workspace"}}`), &file); err != nil {
+		t.Fatal(err)
+	}
+	if got := identityForQuota("codex", file); got.scope != "workspace" || file.IDToken.PlanType != "pro" {
+		t.Fatal("expected workspace and plan from one metadata object")
+	}
+}
+
 func TestUsageCodexPlanTypeIsV2Only(t *testing.T) {
 	resetPaceStore(t)
 	fake := newFakeManagement(t, http.StatusOK, `{"rate_limit":{"primary_window":{"used_percent":12,"reset_at":4070908800,"limit_window_seconds":604800}}}`)

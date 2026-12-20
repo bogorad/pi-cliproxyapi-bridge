@@ -168,8 +168,6 @@ type authFile struct {
 	Failed        int    `json:"failed"`
 	LastRefresh   string `json:"last_refresh"`
 	UpdatedAt     string `json:"updated_at"`
-	// Decode only the recognized plan from the host's optional metadata.
-	PlanType authPlan `json:"id_token,omitempty"`
 	// ID, Priority, Weight and NextRetryAfter feed the routing view: the
 	// host orders fill-first candidates by ID, picks the highest available
 	// priority tier, and skips credentials cooling down until NextRetryAfter.
@@ -177,19 +175,37 @@ type authFile struct {
 	Priority       *flexInt `json:"priority"`
 	Weight         *flexInt `json:"weight"`
 	NextRetryAfter string   `json:"next_retry_after"`
+	// Scope quota history to the workspace reported by management.
+	IDToken *codexIdentity `json:"id_token,omitempty"`
 }
 
-// authPlan ignores opaque tokens and unrecognized metadata. An unexpected
-// value on one credential must not prevent quota reads for the others.
+// Read only the workspace ID and plan from management metadata. Opaque tokens or
+// malformed metadata must not break other accounts or enter the cache.
+type codexIdentity struct {
+	AccountID string   `json:"chatgpt_account_id"`
+	PlanType  authPlan `json:"plan_type,omitempty"`
+	invalid   bool
+}
+
+func (id *codexIdentity) UnmarshalJSON(raw []byte) error {
+	type fields codexIdentity
+	var decoded fields
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		*id = codexIdentity{invalid: true}
+		return nil
+	}
+	*id = codexIdentity(decoded)
+	return nil
+}
+
+// Ignore unknown plans without losing an otherwise usable workspace.
 type authPlan string
 
 func (p *authPlan) UnmarshalJSON(raw []byte) error {
 	*p = ""
-	var token struct {
-		Plan string `json:"plan_type"`
-	}
-	if err := json.Unmarshal(raw, &token); err == nil {
-		switch plan := strings.ToLower(strings.TrimSpace(token.Plan)); plan {
+	var value string
+	if err := json.Unmarshal(raw, &value); err == nil {
+		switch plan := strings.ToLower(strings.TrimSpace(value)); plan {
 		case "plus", "prolite", "pro", "promax":
 			*p = authPlan(plan)
 		}

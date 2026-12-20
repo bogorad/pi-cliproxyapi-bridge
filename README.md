@@ -139,9 +139,18 @@ and omits `lastGood` when no groups remain. Antigravity's optional weekly
 summary is independent. A fresh weekly group can still appear in live
 `groups` during a base failure. Weekly summaries never enter history.
 
-History is in memory, scoped to one configuration and one reading per
-account. An auth index alone cannot establish identity. Removed, replaced,
-disabled or ambiguous accounts lose their history. Contract v1 is unchanged.
+History stays in memory, with one base reading per account and configuration.
+The key includes the Antigravity project or Codex workspace when supplied.
+The bridge stores a digest of the account field because it can contain an
+API key. An auth index alone cannot establish identity. Removed, replaced,
+disabled or ambiguous accounts lose their history. An Antigravity project
+401 or 403 clears history even if the model request was rate limited.
+
+An empty successful response cannot replace a confirmed reading or advance
+its timestamp. Explicit zeros count. An omitted Antigravity fraction needs
+a valid reset time to count as exhausted. As models reset, the bridge
+removes them from history and recomputes the minimum remaining fraction
+and earliest reset from the surviving models. Contract v1 is unchanged.
 
 The 60-second base deadline covers all providers, including OpenCode Go.
 An individual provider timeout allows fallback. If the whole refresh
@@ -561,7 +570,7 @@ plugins:
       enabled: true
       priority: 3
       store:
-        version: 0.14.1
+        version: 0.14.2
       allow_all_api_keys: true      # off = only ticked keys may read quota
       show_extra_analytics: false   # requires CPA Manager Plus
 ```
@@ -668,7 +677,7 @@ that has keeps working against a server that still runs the sidecar.
 
 ## Install
 
-Build the annotated `v0.14.1-fork` tag using the [build instructions](#build). The
+Build the annotated `v0.14.2-fork` tag using the [build instructions](#build). The
 upstream registry points to upstream releases. Copy the versioned shared
 object into the host's plugin directory for the target platform. Select the
 matching version in the plugin configuration.
@@ -680,7 +689,7 @@ plugins:
       enabled: true
       priority: 3
       store:
-        version: 0.14.1
+        version: 0.14.2
       allow_all_api_keys: true
 ```
 
@@ -741,7 +750,7 @@ Two things govern whether a new build is picked up:
 
 ```bash
 # 1. copy the new artifact alongside the current one
-scp dist/pi-bridge-v0.14.1.so root@host:/root/projects/llm-proxy/CLIProxyAPI/plugins/
+scp dist/pi-bridge-v0.14.2.so root@host:/root/projects/llm-proxy/CLIProxyAPI/plugins/
 
 # 2. point store.version at it (an actual edit, not a touch)
 ```

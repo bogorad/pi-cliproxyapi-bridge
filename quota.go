@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -108,6 +109,9 @@ type quotaModel struct {
 	DisplayName       string  `json:"displayName"`
 	RemainingFraction float64 `json:"remainingFraction"`
 	ResetTime         string  `json:"resetTime,omitempty"`
+	// Some v1 adapters render a missing value as zero. Keep the wire
+	// format, but never treat that placeholder as a historical reading.
+	unconfirmed bool
 }
 
 // providerSupported reports whether the bridge knows how to read quota for a
@@ -192,11 +196,11 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 		if provider == "" {
 			provider = normalizeProvider(file.Type)
 		}
-		if provider == "codex" && file.PlanType != "" {
+		if provider == "codex" && file.IDToken != nil && file.IDToken.PlanType != "" {
 			if doc.codexPlans == nil {
 				doc.codexPlans = make(map[int]authPlan)
 			}
-			doc.codexPlans[len(doc.Accounts)] = file.PlanType
+			doc.codexPlans[len(doc.Accounts)] = file.IDToken.PlanType
 		}
 
 		account := usageAccount{
@@ -233,6 +237,7 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 		if errQuota != nil {
 			account.Error = errQuota.Error()
 			account.observation.temporary = temporaryQuotaFailure(errQuota)
+			_, account.observation.missing = errQuota.(noQuotaReading)
 		} else if len(groups) > 0 {
 			// Groups stays an empty slice otherwise, never null.
 			account.Groups = groups
@@ -300,6 +305,20 @@ func simpleGroup(id, label string, remaining float64, resetTime string) quotaGro
 	}
 }
 
+// A successful reply without a usable window leaves prior history alone.
+type noQuotaReading string
+
+func (e noQuotaReading) Error() string { return string(e) }
+
+// Keep the original decoder error in v1, including on an empty HTTP 200.
+func (r apiCallResponse) decodeQuota(out any) error {
+	err := json.Unmarshal([]byte(r.Body), out)
+	if err != nil && strings.TrimSpace(r.Body) == "" {
+		return noQuotaReading(err.Error())
+	}
+	return err
+}
+
 // providerFailure describes an upstream refusal in a form safe to show a
 // client: a status code, never the response body.
 func providerFailure(status int) error {
@@ -333,12 +352,12 @@ func fetchClaudeQuota(ctx context.Context, cfg pluginConfig, authIndex string) (
 	}
 
 	var payload map[string]any
-	if err := json.Unmarshal([]byte(resp.Body), &payload); err != nil {
+	if err := resp.decodeQuota(&payload); err != nil {
 		return nil, err
 	}
 	groups := applyQuotaRules(payload, cfg.rulesFor("claude"))
 	if len(groups) == 0 {
-		return nil, fmt.Errorf("no Anthropic quota windows found")
+		return nil, noQuotaReading("no Anthropic quota windows found")
 	}
 	return groups, nil
 }
@@ -376,7 +395,7 @@ func fetchCodexQuota(ctx context.Context, cfg pluginConfig, authIndex string) ([
 	}
 
 	var payload codexUsagePayload
-	if err := json.Unmarshal([]byte(resp.Body), &payload); err != nil {
+	if err := resp.decodeQuota(&payload); err != nil {
 		return nil, err
 	}
 
@@ -390,11 +409,11 @@ func fetchCodexQuota(ctx context.Context, cfg pluginConfig, authIndex string) ([
 		if groups := applyQuotaRules(generic, rules); len(groups) > 0 {
 			return groups, nil
 		}
-		return nil, fmt.Errorf("no Codex quota windows found")
+		return nil, noQuotaReading("no Codex quota windows found")
 	}
 
 	if payload.RateLimit == nil {
-		return nil, fmt.Errorf("no Codex quota windows found")
+		return nil, noQuotaReading("no Codex quota windows found")
 	}
 
 	groups := []quotaGroup{}
@@ -419,7 +438,7 @@ func fetchCodexQuota(ctx context.Context, cfg pluginConfig, authIndex string) ([
 		))
 	}
 	if len(groups) == 0 {
-		return nil, fmt.Errorf("no Codex quota windows found")
+		return nil, noQuotaReading("no Codex quota windows found")
 	}
 	return groups, nil
 }
@@ -489,13 +508,14 @@ func fetchCopilotQuota(ctx context.Context, cfg pluginConfig, authIndex string) 
 	}
 
 	var payload copilotUsagePayload
-	if err := json.Unmarshal([]byte(resp.Body), &payload); err != nil {
+	if err := resp.decodeQuota(&payload); err != nil {
 		return nil, err
 	}
 
 	premium := payload.QuotaSnapshots.Premium
 	label := "Premium Requests"
 	var fraction float64
+	confirmed := true
 	switch {
 	case premium.Unlimited:
 		fraction = 1
@@ -506,14 +526,18 @@ func fetchCopilotQuota(ctx context.Context, cfg pluginConfig, authIndex string) 
 		fraction = clampFraction(*premium.Remaining / *premium.Entitlement)
 		label = fmt.Sprintf("Premium Requests (%d/%d)",
 			int(*premium.Entitlement-*premium.Remaining), int(*premium.Entitlement))
+	default:
+		confirmed = false
 	}
 
-	return []quotaGroup{simpleGroup(
+	group := simpleGroup(
 		"premium-requests",
 		label,
 		fraction,
 		firstNonEmpty(payload.QuotaResetDateUTC, payload.QuotaResetDate),
-	)}, nil
+	)
+	group.Models[0].unconfirmed = !confirmed
+	return []quotaGroup{group}, nil
 }
 
 // ---- xAI (Grok) ----
@@ -540,7 +564,7 @@ type xaiBillingPayload struct {
 // payload as a weekly window would misstate when quota returns.
 func (p xaiBillingPayload) weeklyEnd() (string, error) {
 	if p.Config == nil || p.Config.CurrentPeriod == nil {
-		return "", fmt.Errorf("no xAI billing period found")
+		return "", noQuotaReading("no xAI billing period found")
 	}
 	period := p.Config.CurrentPeriod
 	if period.Type != xaiWeeklyPeriodType {
@@ -609,7 +633,10 @@ func fetchXAIQuota(ctx context.Context, cfg pluginConfig, authIndex string) ([]q
 	}
 
 	var payload xaiBillingPayload
-	if err := json.Unmarshal([]byte(resp.Body), &payload); err != nil {
+	if err := resp.decodeQuota(&payload); err != nil {
+		if _, empty := err.(noQuotaReading); empty {
+			return nil, noQuotaReading("invalid xAI billing payload")
+		}
 		return nil, fmt.Errorf("invalid xAI billing payload")
 	}
 	end, err := payload.weeklyEnd()
@@ -630,9 +657,21 @@ func fetchXAIQuota(ctx context.Context, cfg pluginConfig, authIndex string) ([]q
 const defaultAntigravityUserAgent = "antigravity/cli/1.5.29"
 
 type antigravityBucket struct {
-	ModelID           string  `json:"modelId"`
-	RemainingFraction float64 `json:"remainingFraction"`
-	ResetTime         string  `json:"resetTime"`
+	ModelID           string   `json:"modelId"`
+	RemainingFraction *float64 `json:"remainingFraction"`
+	ResetTime         string   `json:"resetTime"`
+}
+
+func (b antigravityBucket) model(id, name string) quotaModel {
+	model := quotaModel{ID: id, DisplayName: name, ResetTime: b.ResetTime}
+	if b.RemainingFraction != nil {
+		model.RemainingFraction = clampFraction(*b.RemainingFraction)
+	} else {
+		// Proto3 can omit an exhausted zero. Require a valid reset as
+		// evidence, just as for the independent weekly summary.
+		model.unconfirmed = !quotaResetSyntax.MatchString(b.ResetTime) || parseResetTime(b.ResetTime).IsZero()
+	}
+	return model
 }
 
 type antigravitySummaryBucket struct {
@@ -652,6 +691,10 @@ type antigravitySummaryPayload struct {
 	Groups []antigravitySummaryGroup `json:"groups"`
 }
 
+// Preserve the model error text for v1 without classifying the combined
+// read as temporary when access to the project has been revoked.
+type projectAccessDenied struct{ error }
+
 // The model catalogue is authoritative; project quota is only a fallback.
 func fetchAntigravityQuota(ctx context.Context, cfg pluginConfig, file authFile) ([]quotaGroup, error) {
 	groups, err := fetchAntigravityModelQuota(ctx, cfg, file.AuthIndex)
@@ -659,8 +702,13 @@ func fetchAntigravityQuota(ctx context.Context, cfg pluginConfig, file authFile)
 		return groups, nil
 	}
 	if projectID := strings.TrimSpace(file.ProjectID); projectID != "" {
-		if fallback, errProject := fetchAntigravityProjectQuota(ctx, cfg, file.AuthIndex, projectID); errProject == nil && len(fallback) > 0 {
+		fallback, errProject := fetchAntigravityProjectQuota(ctx, cfg, file.AuthIndex, projectID)
+		if errProject == nil && len(fallback) > 0 {
 			return fallback, nil
+		}
+		var response quotaHTTPError
+		if err != nil && errors.As(errProject, &response) && (response.status == http.StatusUnauthorized || response.status == http.StatusForbidden) {
+			return nil, projectAccessDenied{err}
 		}
 	}
 	return groups, err
@@ -738,12 +786,12 @@ type weeklyBucket struct {
 }
 
 // time.Parse alone accepts single-digit hours, decimal commas and out-of-range offsets.
-var weeklyResetSyntax = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
+var quotaResetSyntax = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
 
 func (b antigravitySummaryBucket) weeklyObservation(bucketID, groupName string) (weeklyBucket, bool) {
 	var reset string
 	var resetAt time.Time
-	if weeklyResetSyntax.MatchString(b.ResetTime) {
+	if quotaResetSyntax.MatchString(b.ResetTime) {
 		if at, err := time.Parse(time.RFC3339Nano, b.ResetTime); err == nil {
 			reset, resetAt = b.ResetTime, at
 		}
@@ -876,7 +924,7 @@ func fetchAntigravityProjectQuota(ctx context.Context, cfg pluginConfig, authInd
 	var payload struct {
 		Buckets []antigravityBucket `json:"buckets"`
 	}
-	if err := json.Unmarshal([]byte(resp.Body), &payload); err != nil {
+	if err := resp.decodeQuota(&payload); err != nil {
 		return nil, err
 	}
 
@@ -885,22 +933,14 @@ func fetchAntigravityProjectQuota(ctx context.Context, cfg pluginConfig, authInd
 		if strings.TrimSpace(bucket.ModelID) == "" {
 			continue
 		}
-		models = append(models, quotaModel{
-			ID:                bucket.ModelID,
-			DisplayName:       bucket.ModelID,
-			RemainingFraction: clampFraction(bucket.RemainingFraction),
-			ResetTime:         bucket.ResetTime,
-		})
+		models = append(models, bucket.model(bucket.ModelID, bucket.ModelID))
 	}
 	return groupAntigravityModels(models), nil
 }
 
 type antigravityModelEntry struct {
-	DisplayName string `json:"displayName"`
-	QuotaInfo   *struct {
-		RemainingFraction float64 `json:"remainingFraction"`
-		ResetTime         string  `json:"resetTime"`
-	} `json:"quotaInfo"`
+	DisplayName string             `json:"displayName"`
+	QuotaInfo   *antigravityBucket `json:"quotaInfo"`
 }
 
 func fetchAntigravityModelQuota(ctx context.Context, cfg pluginConfig, authIndex string) ([]quotaGroup, error) {
@@ -925,7 +965,7 @@ func fetchAntigravityModelQuota(ctx context.Context, cfg pluginConfig, authIndex
 	var payload struct {
 		Models json.RawMessage `json:"models"`
 	}
-	if err := json.Unmarshal([]byte(resp.Body), &payload); err != nil {
+	if err := resp.decodeQuota(&payload); err != nil {
 		return nil, err
 	}
 
@@ -934,7 +974,7 @@ func fetchAntigravityModelQuota(ctx context.Context, cfg pluginConfig, authIndex
 		return nil, err
 	}
 	if len(models) == 0 {
-		return nil, fmt.Errorf("no Antigravity quota reported")
+		return nil, noQuotaReading("no Antigravity quota reported")
 	}
 	return groupAntigravityModels(models), nil
 }
@@ -972,12 +1012,7 @@ func decodeAntigravityModels(raw json.RawMessage) ([]quotaModel, error) {
 		if entry.QuotaInfo == nil {
 			continue
 		}
-		models = append(models, quotaModel{
-			ID:                id,
-			DisplayName:       firstNonEmpty(entry.DisplayName, id),
-			RemainingFraction: clampFraction(entry.QuotaInfo.RemainingFraction),
-			ResetTime:         entry.QuotaInfo.ResetTime,
-		})
+		models = append(models, entry.QuotaInfo.model(id, firstNonEmpty(entry.DisplayName, id)))
 	}
 	return models, nil
 }

@@ -282,6 +282,9 @@ func TestMetaMissingWindowReportsZero(t *testing.T) {
 			t.Fatalf("parse: %v", err)
 		}
 		got := metaGroupsByID(groups)
+		if !got["usage-window"].Models[0].unconfirmed || got["seven-day"].Models[0].unconfirmed {
+			t.Fatal("only the weekly reading was confirmed")
+		}
 		if len(groups) != 2 || groups[0].ID != "usage-window" || groups[1].ID != "seven-day" {
 			t.Fatalf("groups = %+v", groups)
 		}
@@ -321,10 +324,12 @@ func TestMeta429ReportsExhausted(t *testing.T) {
 		name      string
 		body      string
 		wantReset string
+		confirmed bool
 	}{
-		{"with resets_at", `{"error":{"type":"rate_limit","code":"usage_exhausted","resets_at":1763251200,"api_key":"` + fakeMintedKey + `"}}`, "2025-11-16T00:00:00Z"},
-		{"without resets_at", `{"error":{"type":"rate_limit","message":"for ` + fakeUserFullName + `"}}`, ""},
-		{"not json", `rate limited ` + fakeDCAToken, ""},
+		{"with resets_at", `{"error":{"type":"rate_limit","code":"usage_exhausted","resets_at":1763251200,"api_key":"` + fakeMintedKey + `"}}`, "2025-11-16T00:00:00Z", true},
+		{"exhausted without reset", `{"error":{"code":"usage_exhausted"}}`, "", true},
+		{"without resets_at", `{"error":{"type":"rate_limit","message":"for ` + fakeUserFullName + `"}}`, "", false},
+		{"not json", `rate limited ` + fakeDCAToken, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &metaFakeManagement{
@@ -341,6 +346,9 @@ func TestMeta429ReportsExhausted(t *testing.T) {
 				t.Fatalf("groups = %+v", account.Groups)
 			}
 			for _, id := range []string{"usage-window", "seven-day"} {
+				if groups[id].Models[0].unconfirmed == tc.confirmed {
+					t.Fatalf("unexpected exhaustion classification for %s", id)
+				}
 				if groups[id].RemainingFraction != 0 || groups[id].ResetTime != tc.wantReset {
 					t.Fatalf("%s = %+v", id, groups[id])
 				}

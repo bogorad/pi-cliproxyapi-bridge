@@ -76,13 +76,17 @@ func fetchMetaQuota(ctx context.Context, cfg pluginConfig, file authFile) ([]quo
 
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
-		// The account is out of Muse usage. The 429 body is the only place
-		// the reset time can come from.
-		reset := metaExhaustedReset(resp.Body)
-		return []quotaGroup{
+		// Preserve the legacy live zeros. A generic rate limit alone
+		// does not confirm exhaustion for history.
+		reset, exhausted := metaExhaustion(resp.Body)
+		groups := []quotaGroup{
 			simpleGroup("usage-window", metaWindowLabel(nil), 0, reset),
 			simpleGroup("seven-day", "7d Weekly", 0, reset),
-		}, nil
+		}
+		for i := range groups {
+			groups[i].Models[0].unconfirmed = !exhausted
+		}
+		return groups, nil
 	case resp.StatusCode != http.StatusOK:
 		return nil, providerFailure(resp.StatusCode)
 	}
@@ -218,7 +222,9 @@ func parseMetaQuota(body string) ([]quotaGroup, error) {
 		if label == "" {
 			label = metaWindowLabel(minutes)
 		}
-		groups = append(groups, simpleGroup(w.id, label, remaining, reset))
+		group := simpleGroup(w.id, label, remaining, reset)
+		group.Models[0].unconfirmed = w.window == nil || !w.window.UsedPercent.valid
+		groups = append(groups, group)
 	}
 	return groups, nil
 }
@@ -232,21 +238,21 @@ func metaWindowLabel(minutes *float64) string {
 	return codexWindowLabel(&seconds, "Usage")
 }
 
-// metaExhaustedReset reads error.resets_at from a 429 body. Nothing else in
-// that body is decoded, and an unreadable body yields no reset time.
-func metaExhaustedReset(body string) string {
+// Decode only the reset and exhaustion code from a 429.
+func metaExhaustion(body string) (string, bool) {
 	if !isJSONObject([]byte(body)) {
-		return ""
+		return "", false
 	}
 	var payload struct {
 		Error *struct {
-			ResetsAt flexNumber `json:"resets_at"`
+			Code     json.RawMessage `json:"code"`
+			ResetsAt flexNumber      `json:"resets_at"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(body), &payload); err != nil || payload.Error == nil {
-		return ""
+		return "", false
 	}
-	return unixToRFC3339(payload.Error.ResetsAt.unixSeconds())
+	return unixToRFC3339(payload.Error.ResetsAt.unixSeconds()), string(payload.Error.Code) == `"usage_exhausted"`
 }
 
 // flexNumber decodes a JSON number or a numeric string, as Meta has sent
