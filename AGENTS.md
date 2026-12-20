@@ -9,11 +9,13 @@
    retain upstream history when integrating upstream changes. Check the
    resulting diff. For Go changes, run `go test ./...`, `go test -race ./...`
    and `go vet ./...`. Resolve failures before publishing.
-3. Use an annotated tag `v<version>` for each plugin version. Read
-   `pluginVersion` from `main.go` at the tested commit. Tag that commit
-   before removing its branch. Do not keep deployment branches as version
-   records. Never move an existing tag. If upstream already uses the same
-   version for different code, use `v<version>-fork` for our build.
+3. Every tag we create must end in `-fork`. Use annotated tags named
+   `v<version>-fork` for every fork build, even when upstream has no
+   matching version. For example, tag version `0.13.0` as `v0.13.0-fork`.
+   Reserve unsuffixed names for upstream. Never publish an unsuffixed
+   alias for our code or move an existing tag to another commit.
+   Read `pluginVersion` from `main.go` at the tested commit. Tag that commit
+   before removing its branch. Use tags as the version record.
 4. When publication is authorized, push `main` and the new tags to our fork.
    Verify the remote commit and each tag target. Keep a separate branch
    for an open upstream PR until that PR is merged or closed.
