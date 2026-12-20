@@ -40,6 +40,10 @@ type usageDocument struct {
 
 // usageMetadata travels with the base bytes, never in the v1 document.
 type usageMetadata struct {
+	// Key by row in this exact document. Auth indices can be absent or
+	// repeated, and one account must never inherit another account's plan.
+	codexPlans map[int]authPlan
+
 	routing  routingSnapshot
 	weekly   map[string]quotaGroup
 	lastGood map[int]lastGoodQuota
@@ -72,7 +76,6 @@ type usageAccount struct {
 	// Historical readings are attached at serve time for contract v2 only.
 	LastGood    *lastGoodQuota `json:"lastGood,omitempty"`
 	observation quotaObservation
-	PlanType    string `json:"planType,omitempty"`
 	// Priority, Weight and Routing are attached at serve time for contract
 	// v2 only; the cached document never carries them, so v1 stays
 	// byte-compatible.
@@ -82,6 +85,8 @@ type usageAccount struct {
 	// Tokens is cumulative total tokens per model since plugin load, attached
 	// at serve time for contract v2 only, like Priority, Weight and Routing.
 	Tokens map[string]int64 `json:"tokens,omitempty"`
+	// PlanType is optional Codex subscription metadata for contract v2.
+	PlanType string `json:"planType,omitempty"`
 }
 
 type quotaGroup struct {
@@ -186,6 +191,12 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 		provider := normalizeProvider(file.Provider)
 		if provider == "" {
 			provider = normalizeProvider(file.Type)
+		}
+		if provider == "codex" && file.PlanType != "" {
+			if doc.codexPlans == nil {
+				doc.codexPlans = make(map[int]authPlan)
+			}
+			doc.codexPlans[len(doc.Accounts)] = file.PlanType
 		}
 
 		account := usageAccount{

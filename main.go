@@ -74,7 +74,7 @@ import (
 
 const (
 	pluginName    = "pi-bridge"
-	pluginVersion = "0.14.0"
+	pluginVersion = "0.14.1"
 
 	// pluginSchemaVersion is pinned rather than taken from the SDK, so an SDK
 	// bump never silently changes how the host talks to the plugin. 6 is the
@@ -627,6 +627,9 @@ func shapeForContract(encoded []byte, contract int, client authenticatedClient, 
 				g.Pace = nil
 			}
 			a.Groups = append(a.Groups, g)
+		}
+		if a.Provider == "codex" {
+			a.PlanType = string(extras.codexPlans[i])
 		}
 	}
 	attachRouting(&doc, extras.routing, now, extras.model)

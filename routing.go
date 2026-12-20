@@ -61,7 +61,6 @@ type documentRouting struct {
 type routingInput struct {
 	id             string
 	provider       string
-	planType       authPlan // Display metadata only. Never affects routing.
 	priority       int64
 	weight         int64
 	nextRetryAfter time.Time
@@ -173,7 +172,6 @@ func routingInputFor(file authFile) routingInput {
 	return routingInput{
 		id:             strings.TrimSpace(file.ID),
 		provider:       provider,
-		planType:       file.PlanType,
 		priority:       file.Priority.intOr(0),
 		weight:         weight,
 		nextRetryAfter: parseResetTime(file.NextRetryAfter),
@@ -223,9 +221,6 @@ func attachRouting(doc *usageDocument, snap routingSnapshot, now time.Time, mode
 			in.provider = account.Provider
 		}
 		priority, weight := int(in.priority), in.weight
-		if account.Provider == "codex" {
-			account.PlanType = string(in.planType)
-		}
 		account.Priority = &priority
 		account.Weight = &weight
 		account.Routing = &accountRouting{}
