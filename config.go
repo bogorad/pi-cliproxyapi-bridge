@@ -49,9 +49,8 @@ type advancedConfig struct {
 	CapabilitiesTTLSeconds int    `json:"capabilities_ttl_seconds"`
 	PublicBaseURL          string `json:"public_base_url"`
 
-	// LastGoodMaxAgeSeconds bounds how long the last good quota read of an
-	// account is served, marked stale, while its reads fail. 0 or absent
-	// means the default (24 h); a negative value turns the fallback off.
+	// LastGoodMaxAgeSeconds limits optional v2 history. Zero selects one
+	// day. Negative values disable it.
 	LastGoodMaxAgeSeconds int `json:"last_good_max_age_seconds"`
 
 	// XAIClientVersion is sent as x-grok-client-version on the xAI billing
@@ -299,9 +298,7 @@ func (c pluginConfig) paceMinSpan() time.Duration {
 	return time.Duration(c.advanced.PaceMinMinutes) * time.Minute
 }
 
-// defaultLastGoodMaxAgeSeconds keeps a last good quota read for one day. That
-// covers the short read failures seen in practice by far, and a weekly window
-// still shows a usable number after it.
+// The retention ceiling also bounds conversion to time.Duration.
 const defaultLastGoodMaxAgeSeconds = 24 * 60 * 60
 
 // lastGoodMaxAge is the maximum age of a last good quota read. Zero means the
@@ -310,7 +307,7 @@ func (c pluginConfig) lastGoodMaxAge() time.Duration {
 	if c.advanced.LastGoodMaxAgeSeconds <= 0 {
 		return 0
 	}
-	return time.Duration(c.advanced.LastGoodMaxAgeSeconds) * time.Second
+	return time.Duration(min(c.advanced.LastGoodMaxAgeSeconds, defaultLastGoodMaxAgeSeconds)) * time.Second
 }
 
 func (c pluginConfig) allowAll() bool {

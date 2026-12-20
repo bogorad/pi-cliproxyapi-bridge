@@ -74,7 +74,7 @@ import (
 
 const (
 	pluginName    = "pi-bridge"
-	pluginVersion = "0.13.0"
+	pluginVersion = "0.14.0"
 
 	// pluginSchemaVersion is pinned rather than taken from the SDK, so an SDK
 	// bump never silently changes how the host talks to the plugin. 6 is the
@@ -159,7 +159,7 @@ func newPluginState(cfg pluginConfig, err error) *pluginState {
 		cfg:      cfg,
 		err:      err,
 		cache:    newTTLCache(),
-		lastGood: newLastGoodStore(),
+		lastGood: &lastGoodStore{},
 	}
 }
 
@@ -384,9 +384,7 @@ func pluginRegistration() registration {
 			GitHubRepository: "https://github.com/abix5/pi-cliproxyapi",
 			ConfigFields:     fields,
 		},
-		// ModelRouter stays off on this deploy branch: pi-bridge stays a
-		// read-only reporter (ADR-028) and avoids intercepting inference
-		// request bodies while server.max-request-body-bytes is unset.
+		// This fork reports quota without intercepting inference requests.
 		Capabilities: registrationCapabilities{UsagePlugin: true, ManagementAPI: true, ModelRouter: false},
 	}
 }
@@ -530,7 +528,7 @@ func handleUsage(st *pluginState, client authenticatedClient, query url.Values, 
 		}
 	}
 
-	extras := usageExtras{paceMinSpan: cfg.paceMinSpan()}
+	extras := usageExtras{paceMinSpan: cfg.paceMinSpan(), lastGoodMaxAge: cfg.lastGoodMaxAge()}
 	// The session lookup is a cheap in-process host call made per request, so
 	// clients with different sessions still share one upstream fetch.
 	if contract >= contractLatest {
@@ -553,11 +551,14 @@ func handleUsage(st *pluginState, client authenticatedClient, query url.Values, 
 	// The routing inputs are cached with the bytes of the refresh that read
 	// them, so a reader never pairs a body with another refresh's routing.
 	encoded, meta, storedAt, err := usageCache.getOrBuildWithMeta(ctx, cacheKey, ttl, func() ([]byte, any, error) {
-		doc, err := usageBuilder(ctx, st)
+		doc, err := usageBuilder(ctx, cfg)
 		if err != nil {
 			return nil, nil, err
 		}
 		encoded, err := json.Marshal(doc)
+		if err == nil {
+			doc.lastGood = st.lastGood.update(doc.Accounts, time.Now(), extras.lastGoodMaxAge)
+		}
 		return encoded, doc.usageMetadata, err
 	})
 	if err != nil {
@@ -569,16 +570,15 @@ func handleUsage(st *pluginState, client authenticatedClient, query url.Values, 
 }
 
 // usageBuilder reads the upstream quota document; tests wrap it.
-var usageBuilder = func(ctx context.Context, st *pluginState) (usageDocument, error) {
-	return buildUsageWith(ctx, st.cfg, st.lastGood, time.Now())
-}
+var usageBuilder = buildUsage
 
 // usageExtras carries what contract v2 attaches per request, outside the
 // shared cache.
 type usageExtras struct {
 	// paceMinSpan is the shortest history a pace is published for; zero
 	// publishes no pace at all.
-	paceMinSpan time.Duration
+	paceMinSpan    time.Duration
+	lastGoodMaxAge time.Duration
 	// session is the requesting session's binding, nil when not asked for.
 	session *sessionBinding
 	usageMetadata
@@ -592,7 +592,7 @@ type usageExtras struct {
 // authenticated client hint and the per-window pace.
 func shapeForContract(encoded []byte, contract int, client authenticatedClient, storedAt time.Time, ttl time.Duration, extras usageExtras) []byte {
 	if contract < contractLatest {
-		return withoutLastGood(encoded)
+		return encoded
 	}
 
 	var doc usageDocument
@@ -600,7 +600,12 @@ func shapeForContract(encoded []byte, contract int, client authenticatedClient, 
 		return encoded
 	}
 	now := time.Now()
-	markPassedResets(&doc, now)
+	for i := range doc.Accounts {
+		for j := range doc.Accounts[i].Groups {
+			group := &doc.Accounts[i].Groups[j]
+			group.Stale = resetPassed(group.ResetTime, now)
+		}
+	}
 	doc.Client = &clientIdentity{KeyHint: client.KeyHint}
 	doc.Models = tokenModelSnapshot(doc.Accounts)
 	doc.Cache = &cacheInfo{
@@ -613,8 +618,10 @@ func shapeForContract(encoded []byte, contract int, client authenticatedClient, 
 	}
 	for i := range doc.Accounts {
 		a := &doc.Accounts[i]
+		if prior, ok := extras.lastGood[i]; ok {
+			a.LastGood = prior.visible(now, extras.lastGoodMaxAge)
+		}
 		if g, ok := extras.weekly[a.AuthIndex]; ok && a.Provider == "antigravity" {
-			// A cached weekly forecast ends at the same reset as its bucket.
 			if resetPassed(g.ResetTime, now) {
 				g.Stale = true
 				g.Pace = nil

@@ -103,14 +103,17 @@ func TestCatalogReadersNeverWaitOnASlowRefresh(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if waited := time.Since(start); waited > 500*time.Millisecond {
+	waited := time.Since(start)
+	// All readers returned with the gate still closed. The background
+	// fetch may not have been scheduled yet, so count it after it finishes.
+	close(g.gate)
+	settle(t, c)
+	if waited > 500*time.Millisecond {
 		t.Fatalf("readers waited %v on a gated refresh", waited)
 	}
 	if got := g.calls.Load(); got != 2 {
 		t.Fatalf("fetches = %d, want the cold one plus exactly one refresh", got)
 	}
-	close(g.gate)
-	settle(t, c)
 }
 
 // With no snapshot, callers wait a bounded time for a single refresh and then

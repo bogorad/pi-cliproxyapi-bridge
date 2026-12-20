@@ -174,7 +174,7 @@ func fetchOpenCodeGoQuota(ctx context.Context, cfg pluginConfig, authIndex, usag
 	return parseOpenCodeGoUsage(resp.Body)
 }
 
-func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *routingSnapshot) []baseQuotaRead {
+func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *routingSnapshot) []usageAccount {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -183,7 +183,7 @@ func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *r
 		return nil
 	}
 
-	var reads []baseQuotaRead
+	var reads []usageAccount
 	for _, provider := range providers {
 		usageURL, ok := openCodeGoUsageURL(provider.BaseURL)
 		if !ok {
@@ -191,7 +191,7 @@ func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *r
 		}
 		baseName := firstNonEmpty(strings.TrimSpace(provider.Name), strings.TrimSpace(provider.Prefix), openCodeGoProvider)
 		if provider.Disabled {
-			reads = append(reads, baseQuotaRead{account: usageAccount{
+			reads = append(reads, usageAccount{
 				Provider:  openCodeGoProvider,
 				Account:   baseName,
 				Label:     baseName,
@@ -199,7 +199,7 @@ func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *r
 				Disabled:  true,
 				Supported: true,
 				Groups:    []quotaGroup{},
-			}})
+			})
 			continue
 		}
 
@@ -233,14 +233,16 @@ func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *r
 				Groups:    []quotaGroup{},
 			}
 
-			key := lastGoodKey(openCodeGoProvider, authFile{
-				AuthIndex: authIndex,
-				Name:      baseName,
-				Account:   label,
-			})
-			read := baseQuotaRead{account: account, key: key}
-			read.setQuota(fetchOpenCodeGoQuota(ctx, cfg, authIndex, usageURL))
-			reads = append(reads, read)
+			// A slot label and index cannot distinguish a replaced API key.
+			// Publish only live readings for these compatibility entries.
+			groups, err := fetchOpenCodeGoQuota(ctx, cfg, authIndex, usageURL)
+			if err != nil {
+				account.Error = err.Error()
+			} else {
+				account.Groups = groups
+				account.observation.at = time.Now()
+			}
+			reads = append(reads, account)
 		}
 	}
 	return reads

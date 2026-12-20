@@ -272,8 +272,8 @@ func TestTruncatedBaseDoesNotPublish(t *testing.T) {
 		if elapsed := time.Since(start); elapsed != 60*time.Second {
 			t.Errorf("base budget = %s", elapsed)
 		}
-		if _, _, ok := st.cache.get("usage"); ok || summaries != 0 || len(paceStore.series) != 0 || st.lastGood.len() != 0 {
-			t.Errorf("truncated refresh: cached=%v summaries=%d sampled=%d lastGood=%d", ok, summaries, len(paceStore.series), st.lastGood.len())
+		if _, _, ok := st.cache.get("usage"); ok || summaries != 0 || len(paceStore.series) != 0 || len(st.lastGood.entries) != 0 {
+			t.Errorf("truncated refresh: cached=%v summaries=%d sampled=%d lastGood=%d", ok, summaries, len(paceStore.series), len(st.lastGood.entries))
 		}
 		blocked = false
 		accounts := usageAccounts(t, usageRoute(t, "1", 200), 3)

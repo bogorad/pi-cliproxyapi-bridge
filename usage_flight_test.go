@@ -27,11 +27,11 @@ func TestConcurrentUsageMissesShareOneBuild(t *testing.T) {
 	entered := make(chan struct{}, 2)
 	gate := make(chan struct{})
 	saved := usageBuilder
-	usageBuilder = func(ctx context.Context, st *pluginState) (usageDocument, error) {
+	usageBuilder = func(ctx context.Context, cfg pluginConfig) (usageDocument, error) {
 		builds.Add(1)
 		entered <- struct{}{}
 		<-gate
-		return saved(ctx, st)
+		return saved(ctx, cfg)
 	}
 	t.Cleanup(func() { usageBuilder = saved })
 

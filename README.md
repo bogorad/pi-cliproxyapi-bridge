@@ -120,13 +120,34 @@ response. Other token fields stay private. A missing or unrecognized tier
 leaves the field absent. The plan does not affect routing or the `weight`
 field.
 
-When a base quota read fails, v2 can return that account's last good base
-groups. The account carries `stale: true`, `lastGoodAt`, `staleSince` and
-the current `error`. Each reused group carries `stale: true`. The plugin
-keeps the groups in memory for up to `last_good_max_age_seconds` (default
-one day). Removing the account or changing the configuration clears them.
-On the first failure without a stored reading, the account has an error
-and empty base groups. V1 always returns that form on a base read failure.
+After a temporary quota failure (HTTP 408, 429, 5xx or a request timeout),
+v2 can include an account's last successful base reading in `lastGood`.
+The live response keeps its error and empty base groups.
+
+```json
+{
+  "provider": "codex",
+  "error": "provider API failed: 429",
+  "groups": [],
+  "lastGood": {
+    "observedAt": "2026-12-20T12:00:00Z",
+    "groups": [{"id": "primary-window", "remainingFraction": 0.72,
+                "resetTime": "2026-12-24T00:00:00Z"}]
+  }
+}
+```
+
+Use `groups` for current decisions. Clients that opt into history choose
+their own age limit from `observedAt` (UTC RFC 3339). Repeated failures
+preserve that timestamp. Historical groups have no pace forecast. The
+bridge checks age and reset times on every response, including cache hits,
+and omits `lastGood` when no groups remain. Antigravity's optional weekly
+summary is independent. A fresh weekly group can still appear in live
+`groups` during a base failure. Weekly summaries never enter history.
+
+History is in memory, scoped to one configuration and one reading per
+account. An auth index alone cannot establish identity. Removed, replaced,
+disabled or ambiguous accounts lose their history. Contract v1 is unchanged.
 
 The 60-second base deadline covers all providers, including OpenCode Go.
 An individual provider timeout allows fallback. If the whole refresh
@@ -400,8 +421,9 @@ applies any per-key `proxy-url`.
 - Reports `rolling-window`, `seven-day`, and `monthly` groups with
   `remainingFraction = 1 - percent/100` and RFC 3339 `resetTime`.
 - Any window with status `rate-limited` reports `remainingFraction = 0`.
-- `monthly` requires a whole number `0..100`; missing or invalid values fail
-  the account read and trigger the last-good fallback rather than reporting full.
+- `monthly` requires a whole number in the range 0..100. A missing or
+  invalid value fails the account read. Compatibility entries have only
+  a slot label and index, so they cannot safely reuse a previous reading.
 
 ### Antigravity weekly quota
 
@@ -411,9 +433,8 @@ base read error. After all providers' base reads, the plugin spends at most
 two seconds total on optional summaries. If a summary fails, times out, is
 skipped or has no usable weekly data, v2 omits that group for this refresh.
 A missing weekly group means the weekly allowance is unknown. A fresh
-weekly reading can accompany stale 5-hour groups. Check each group's
-`stale` flag. The bridge never replays an earlier weekly reading on
-summary failure.
+weekly reading can accompany historical 5-hour groups in `lastGood`.
+The bridge never replays an earlier weekly reading on summary failure.
 
 For each attempted account the plugin calls
 `POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
@@ -530,7 +551,7 @@ plugins:
       enabled: true
       priority: 3
       store:
-        version: 0.13.0
+        version: 0.14.0
       allow_all_api_keys: true      # off = only ticked keys may read quota
       show_extra_analytics: false   # requires CPA Manager Plus
 ```
@@ -566,7 +587,7 @@ Leave `advanced` empty unless a URL, secret source, or cache TTL must differ:
 | `cpam_admin_key_env` / `cpam_admin_key_file` | unset |
 | `usage_ttl_seconds` | `120` |
 | `capabilities_ttl_seconds` | `300` |
-| `last_good_max_age_seconds` | `86400` (how long a last good quota read is served while reads fail; negative turns it off) |
+| `last_good_max_age_seconds` | `86400` seconds (default and maximum, zero selects the default, negative disables history) |
 | `xai_client_version` | `1.0.13` (sent as `x-grok-client-version`) |
 | `antigravity_user_agent` | `antigravity/cli/1.5.29` (also for blank input; summary `User-Agent` only) |
 | `pace_lookback_minutes` | `60` (quota history the burn rate is fitted over) |
@@ -637,7 +658,7 @@ that has keeps working against a server that still runs the sidecar.
 
 ## Install
 
-Build this fork from source using the [build instructions](#build). The
+Build the annotated `v0.14.0-fork` tag using the [build instructions](#build). The
 upstream registry points to upstream releases. Copy the versioned shared
 object into the host's plugin directory for the target platform. Select the
 matching version in the plugin configuration.
@@ -649,7 +670,7 @@ plugins:
       enabled: true
       priority: 3
       store:
-        version: 0.13.0
+        version: 0.14.0
       allow_all_api_keys: true
 ```
 
@@ -710,7 +731,7 @@ Two things govern whether a new build is picked up:
 
 ```bash
 # 1. copy the new artifact alongside the current one
-scp dist/pi-bridge-v0.13.0.so root@host:/root/projects/llm-proxy/CLIProxyAPI/plugins/
+scp dist/pi-bridge-v0.14.0.so root@host:/root/projects/llm-proxy/CLIProxyAPI/plugins/
 
 # 2. point store.version at it (an actual edit, not a touch)
 ```

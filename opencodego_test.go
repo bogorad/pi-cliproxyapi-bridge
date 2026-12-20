@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 func TestOpenCodeGoUsageURL(t *testing.T) {
@@ -107,7 +106,7 @@ func TestParseOpenCodeGoUsageRejectsInvalidMonthly(t *testing.T) {
 	}
 }
 
-func TestBuildUsageIncludesOpenCodeGoMultipleKeysAndFallback(t *testing.T) {
+func TestBuildUsageOpenCodeGoMultipleKeysAndAmbiguousIdentity(t *testing.T) {
 	var mu sync.Mutex
 	failSecond := false
 	var sawAuthHeaders []string
@@ -174,11 +173,9 @@ func TestBuildUsageIncludesOpenCodeGoMultipleKeysAndFallback(t *testing.T) {
 	cfg.advanced.ManagementURL = srv.URL + "/v0/management"
 	cfg.advanced.ManagementKeyEnv = "TEST_MGMT_KEY"
 
-	store := newLastGoodStore()
-	t0 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
-	doc, err := buildUsageWith(context.Background(), cfg, store, t0)
+	doc, err := buildUsage(context.Background(), cfg)
 	if err != nil {
-		t.Fatalf("buildUsageWith: %v", err)
+		t.Fatalf("buildUsage: %v", err)
 	}
 	if len(doc.Accounts) != 2 {
 		t.Fatalf("len(accounts) = %d, want 2", len(doc.Accounts))
@@ -199,16 +196,16 @@ func TestBuildUsageIncludesOpenCodeGoMultipleKeysAndFallback(t *testing.T) {
 		t.Fatalf("secret leaked into usage document")
 	}
 
-	// Second poll fails for key 2 and falls back to stale last good groups.
+	// A label and index alone must never transfer quota to a replacement key.
 	mu.Lock()
 	failSecond = true
 	mu.Unlock()
-	doc2, err := buildUsageWith(context.Background(), cfg, store, t0.Add(3*time.Minute))
+	doc2, err := buildUsage(context.Background(), cfg)
 	if err != nil {
-		t.Fatalf("buildUsageWith (fallback): %v", err)
+		t.Fatalf("buildUsage: %v", err)
 	}
 	acc2 := doc2.Accounts[1]
-	if !acc2.Stale || acc2.Error == "" || len(acc2.Groups) != 3 || !acc2.Groups[2].Stale || acc2.Groups[2].RemainingFraction != 0.90 {
-		t.Fatalf("fallback account[1] = %+v", acc2)
+	if acc2.Error == "" || len(acc2.Groups) != 0 || acc2.observation.key != (quotaIdentity{}) {
+		t.Fatalf("ambiguous account[1] = %+v", acc2)
 	}
 }

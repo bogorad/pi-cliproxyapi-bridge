@@ -24,7 +24,7 @@ func TestAntigravityWeeklyWithLastGoodBase(t *testing.T) {
 				`{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":%g,"resetTime":%q}]}]}`, remaining, weeklyReset)}
 		}
 		weekly := weeklyReply(0.6)
-		st := weeklyHost(t, []authFile{{Provider: "antigravity", AuthIndex: "ag"}}, func(_ context.Context, req apiCallRequest) apiCallResponse {
+		st := weeklyHost(t, []authFile{{Provider: "antigravity", AuthIndex: "ag", Email: "test@example.org"}}, func(_ context.Context, req apiCallRequest) apiCallResponse {
 			switch req.URL {
 			case modelsURL:
 				return base
@@ -36,37 +36,33 @@ func TestAntigravityWeeklyWithLastGoodBase(t *testing.T) {
 			}
 		})
 		initial := usageAccounts(t, usageRoute(t, "2", http.StatusOK), 1)[0]
-		if initial.Error != "" || initial.Stale || len(initial.Groups) != 3 ||
+		if initial.Error != "" || initial.LastGood != nil || len(initial.Groups) != 3 ||
 			initial.Groups[0].ID != "pro-models" || initial.Groups[0].Stale ||
 			initial.Groups[1].ID != "flash-models" || initial.Groups[1].Stale ||
 			initial.Groups[2].ID != "seven-day" || initial.Groups[2].Stale || initial.Groups[2].RemainingFraction != 0.6 {
 			t.Fatalf("initial read: %+v", initial)
 		}
 		wantBase := initial.Groups[:2]
-		for i := range wantBase {
-			wantBase[i].Stale = true
-		}
 
 		expire := time.Duration(st.cfg.advanced.UsageTTLSeconds+1) * time.Second
 		time.Sleep(expire)
-		failedAt := time.Now().UTC().Format(time.RFC3339)
 		base = apiCallResponse{StatusCode: http.StatusTooManyRequests}
 		weekly = weeklyReply(0.3)
 		checkFallback := func(account usageAccount) {
 			t.Helper()
-			if account.Error == "" || !account.Stale || account.LastGoodAt != readAt.Format(time.RFC3339) || account.StaleSince != failedAt {
+			if account.Error == "" || account.LastGood == nil || !account.LastGood.ObservedAt.Equal(readAt) {
 				t.Fatalf("missing base failure or last-good metadata: %+v", account)
 			}
-			if len(account.Groups) < len(wantBase) || !reflect.DeepEqual(account.Groups[:len(wantBase)], wantBase) {
-				t.Fatalf("base fallback groups = %+v, want %+v", account.Groups, wantBase)
+			if !reflect.DeepEqual(account.LastGood.Groups, wantBase) {
+				t.Fatalf("base fallback groups = %+v, want %+v", account.LastGood.Groups, wantBase)
 			}
 		}
 		failed := usageAccounts(t, usageRoute(t, "2", http.StatusOK), 1)[0]
 		checkFallback(failed)
-		if len(failed.Groups) != 3 {
-			t.Fatalf("want two base groups and one weekly group, got %+v", failed.Groups)
+		if len(failed.Groups) != 1 {
+			t.Fatalf("want only a fresh weekly group, got %+v", failed.Groups)
 		}
-		group := failed.Groups[2]
+		group := failed.Groups[0]
 		if group.ID != "seven-day" || group.Stale || group.RemainingFraction != 0.3 || group.ResetTime != weeklyReset {
 			t.Fatalf("want fresh weekly group, got %+v", group)
 		}
@@ -75,7 +71,7 @@ func TestAntigravityWeeklyWithLastGoodBase(t *testing.T) {
 			body := usageRoute(t, version, http.StatusOK)
 			account := usageAccounts(t, body, 1)[0]
 			if account.Error != failed.Error || account.Groups == nil || len(account.Groups) != 0 ||
-				bytes.Contains(body, []byte(`"stale"`)) || bytes.Contains(body, []byte(`"lastGoodAt"`)) || bytes.Contains(body, []byte(`"staleSince"`)) {
+				bytes.Contains(body, []byte(`"stale"`)) || bytes.Contains(body, []byte(`"lastGood"`)) || bytes.Contains(body, []byte(`"staleSince"`)) {
 				t.Fatalf("contract %q should expose only the read error: %s", version, body)
 			}
 		}
@@ -84,7 +80,7 @@ func TestAntigravityWeeklyWithLastGoodBase(t *testing.T) {
 		weekly = apiCallResponse{StatusCode: http.StatusForbidden}
 		failed = usageAccounts(t, usageRoute(t, "2", http.StatusOK), 1)[0]
 		checkFallback(failed)
-		if len(failed.Groups) != len(wantBase) {
+		if len(failed.Groups) != 0 {
 			t.Fatalf("weekly failure left extra groups: %+v", failed.Groups)
 		}
 		if got := len(paceStore.samples("ag", "flash-models")); got != 1 {
@@ -123,7 +119,7 @@ func TestOpenCodeGoCompletesBeforeWeeklyAndSharesBaseDeadline(t *testing.T) {
 		}
 		var calls []string
 		blocked := true
-		st := weeklyHost(t, []authFile{{Provider: "antigravity", AuthIndex: "ag"}}, func(ctx context.Context, req apiCallRequest) apiCallResponse {
+		st := weeklyHost(t, []authFile{{Provider: "antigravity", AuthIndex: "ag", Email: "test@example.org"}}, func(ctx context.Context, req apiCallRequest) apiCallResponse {
 			switch req.URL {
 			case modelsURL:
 				calls = append(calls, "models")
@@ -150,14 +146,14 @@ func TestOpenCodeGoCompletesBeforeWeeklyAndSharesBaseDeadline(t *testing.T) {
 			}
 		}, provider)
 		usageRoute(t, "2", http.StatusBadGateway)
-		if !slices.Equal(calls, []string{"models", "first", "second"}) || st.lastGood.len() != 0 || len(paceStore.series) != 0 {
-			t.Fatalf("partial refresh committed: %v, stored=%d, sampled=%d", calls, st.lastGood.len(), len(paceStore.series))
+		if !slices.Equal(calls, []string{"models", "first", "second"}) || len(st.lastGood.entries) != 0 || len(paceStore.series) != 0 {
+			t.Fatalf("partial refresh committed: %v, stored=%d, sampled=%d", calls, len(st.lastGood.entries), len(paceStore.series))
 		}
 		calls = nil
 		blocked = false
 		accounts := usageAccounts(t, usageRoute(t, "2", http.StatusOK), 3)
-		if !slices.Equal(calls, []string{"models", "first", "second", "weekly"}) || st.lastGood.len() != 3 {
-			t.Fatalf("wrong read order or stored count: %v, stored=%d", calls, st.lastGood.len())
+		if !slices.Equal(calls, []string{"models", "first", "second", "weekly"}) || len(st.lastGood.entries) != 1 {
+			t.Fatalf("wrong read order or stored count: %v, stored=%d", calls, len(st.lastGood.entries))
 		}
 		for _, a := range accounts[1:] {
 			if a.Provider != openCodeGoProvider || len(a.Groups) != 1 || a.Groups[0].ID != "monthly" || a.Groups[0].RemainingFraction != 0.7 {

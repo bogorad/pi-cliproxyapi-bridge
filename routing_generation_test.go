@@ -91,12 +91,12 @@ func TestRoutingFollowsTheCacheGenerationOfItsBody(t *testing.T) {
 	release := make(chan struct{})
 	entered := make(chan struct{})
 	saved := usageBuilder
-	usageBuilder = func(ctx context.Context, st *pluginState) (usageDocument, error) {
-		if st == oldState {
+	usageBuilder = func(ctx context.Context, cfg pluginConfig) (usageDocument, error) {
+		if cfg.advanced.ManagementURL == oldCfg.advanced.ManagementURL {
 			close(entered)
 			<-release
 		}
-		return saved(ctx, st)
+		return saved(ctx, cfg)
 	}
 	t.Cleanup(func() { usageBuilder = saved })
 
@@ -115,9 +115,6 @@ func TestRoutingFollowsTheCacheGenerationOfItsBody(t *testing.T) {
 	}
 	close(release)
 	wg.Wait()
-	if oldState.lastGood.len() != 2 || newState.lastGood.len() != 2 {
-		t.Fatal("each configuration must keep its own last-good quota")
-	}
 
 	if got := activeOf(t, decodeUsage(t, oldRaw, oldErr)); got != "xai-1" {
 		t.Fatalf("old generation active = %q, want xai-1", got)

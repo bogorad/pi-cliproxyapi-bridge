@@ -80,7 +80,7 @@ func postJSON(ctx context.Context, url, bearer string, payload any, out any) err
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("upstream returned status %d", resp.StatusCode)
+		return quotaHTTPError{status: resp.StatusCode, management: true}
 	}
 	if out == nil {
 		return nil

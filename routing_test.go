@@ -273,7 +273,7 @@ func TestUsageV2PublishesRoutingAndV1IsUnchanged(t *testing.T) {
 
 func TestUsageCodexPlanTypeIsV2Only(t *testing.T) {
 	resetPaceStore(t)
-	fake := newFakeManagement(t, http.StatusOK, codexOK(12).body)
+	fake := newFakeManagement(t, http.StatusOK, `{"rate_limit":{"primary_window":{"used_percent":12,"reset_at":4070908800,"limit_window_seconds":604800}}}`)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v0/management/auth-files", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"files":[
@@ -300,12 +300,12 @@ func TestUsageCodexPlanTypeIsV2Only(t *testing.T) {
 	if len(doc.Accounts) != 7 || bytes.Count(v2, []byte(`"planType"`)) != 2 {
 		t.Fatal("expected planType only on the two recognized Codex accounts")
 	}
-	for index, want := range map[string]string{"max": "promax", "regular": "pro"} {
-		if got := accountByIndex(t, doc, index).PlanType; got != want {
-			t.Errorf("account %s planType = %q, want %q", index, got, want)
+	for index, want := range []string{"promax", "pro"} {
+		if got := doc.Accounts[index].PlanType; got != want {
+			t.Errorf("account %d planType = %q, want %q", index, got, want)
 		}
 	}
-	if maxAccount := accountByIndex(t, doc, "max"); maxAccount.Weight == nil || *maxAccount.Weight != 1 {
+	if maxAccount := doc.Accounts[0]; maxAccount.Weight == nil || *maxAccount.Weight != 1 {
 		t.Fatal("Pro Max must keep its configured routing weight")
 	}
 	v1 := serveUsage(t, cfg, nil, contractV1)

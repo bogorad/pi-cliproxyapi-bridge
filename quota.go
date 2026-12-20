@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -41,8 +40,9 @@ type usageDocument struct {
 
 // usageMetadata travels with the base bytes, never in the v1 document.
 type usageMetadata struct {
-	routing routingSnapshot
-	weekly  map[string]quotaGroup
+	routing  routingSnapshot
+	weekly   map[string]quotaGroup
+	lastGood map[int]lastGoodQuota
 }
 
 type clientIdentity struct {
@@ -69,19 +69,13 @@ type usageAccount struct {
 	Supported     bool         `json:"supported"`
 	Error         string       `json:"error,omitempty"`
 	Groups        []quotaGroup `json:"groups"`
-
-	// Stale describes the base groups only. A fresh weekly summary can
-	// accompany a failed base read. LastGoodAt is the time of
-	// that good read and StaleSince the first failed read after it (RFC 3339).
-	// Contract v2 only. All three are omitted while reads succeed.
-	Stale      bool   `json:"stale,omitempty"`
-	LastGoodAt string `json:"lastGoodAt,omitempty"`
-	StaleSince string `json:"staleSince,omitempty"`
-
-	// PlanType, Priority, Weight and Routing are attached at serve time for contract
+	// Historical readings are attached at serve time for contract v2 only.
+	LastGood    *lastGoodQuota `json:"lastGood,omitempty"`
+	observation quotaObservation
+	PlanType    string `json:"planType,omitempty"`
+	// Priority, Weight and Routing are attached at serve time for contract
 	// v2 only; the cached document never carries them, so v1 stays
 	// byte-compatible.
-	PlanType string          `json:"planType,omitempty"`
 	Priority *int            `json:"priority,omitempty"`
 	Weight   *int64          `json:"weight,omitempty"`
 	Routing  *accountRouting `json:"routing,omitempty"`
@@ -96,9 +90,7 @@ type quotaGroup struct {
 	RemainingFraction float64      `json:"remainingFraction"`
 	ResetTime         string       `json:"resetTime,omitempty"`
 	Models            []quotaModel `json:"models,omitempty"`
-	// Stale marks numbers that are not current: the group comes from the
-	// last good read, or its reset time has passed. Contract v2 only.
-	Stale bool `json:"stale,omitempty"`
+	Stale             bool         `json:"stale,omitempty"`
 	// Pace is attached at serve time for contract v2 only; the cached
 	// document never carries it, so v1 stays byte-compatible.
 	Pace *quotaPace `json:"pace,omitempty"`
@@ -156,31 +148,12 @@ const (
 	weeklyBudget    = 2 * time.Second
 )
 
-// A base read stays private until all providers finish within the deadline.
-// Only successful, complete refreshes may update shared history.
-type baseQuotaRead struct {
-	account  usageAccount
-	key      string // Empty for accounts without a quota request.
-	observed time.Time
+func resetPassed(value string, now time.Time) bool {
+	reset := parseResetTime(value)
+	return !reset.IsZero() && !reset.After(now)
 }
 
-func (r *baseQuotaRead) setQuota(groups []quotaGroup, err error) {
-	if err == nil && len(groups) == 0 {
-		err = errNoQuotaGroups
-	}
-	if err != nil {
-		r.account.Error = err.Error()
-		return
-	}
-	r.account.Groups = groups
-	r.observed = time.Now()
-}
-
-func buildUsage(ctx context.Context, cfg pluginConfig) (usageDocument, error) {
-	return buildUsageWith(ctx, cfg, newLastGoodStore(), time.Now())
-}
-
-func buildUsageWith(parent context.Context, cfg pluginConfig, store *lastGoodStore, now time.Time) (usageDocument, error) {
+func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error) {
 	ctx, cancel := context.WithTimeout(parent, baseQuotaBudget)
 	defer cancel()
 	files, err := cfg.fetchAuthFiles(ctx)
@@ -190,8 +163,8 @@ func buildUsageWith(parent context.Context, cfg pluginConfig, store *lastGoodSto
 
 	doc := usageDocument{
 		SchemaVersion: 1,
-		GeneratedAt:   now.UTC().Format(time.RFC3339),
-		Accounts:      make([]usageAccount, 0, len(files)),
+		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
+		Accounts:      []usageAccount{},
 		Unsupported:   []string{},
 	}
 
@@ -203,7 +176,6 @@ func buildUsageWith(parent context.Context, cfg pluginConfig, store *lastGoodSto
 	// provider-level estimate; they never hold up the quota document.
 	routing.models = authModelsWithin(authModelsWait)
 
-	reads := make([]baseQuotaRead, 0, len(files))
 	var weeklyFiles []authFile
 	unsupported := map[string]bool{}
 	for _, file := range files {
@@ -235,7 +207,7 @@ func buildUsageWith(parent context.Context, cfg pluginConfig, store *lastGoodSto
 			if provider != "" {
 				unsupported[provider] = true
 			}
-			reads = append(reads, baseQuotaRead{account: account})
+			doc.Accounts = append(doc.Accounts, account)
 			continue
 		}
 
@@ -245,40 +217,31 @@ func buildUsageWith(parent context.Context, cfg pluginConfig, store *lastGoodSto
 		if provider == "antigravity" {
 			weeklyFiles = append(weeklyFiles, file)
 		}
-		read := baseQuotaRead{account: account, key: lastGoodKey(provider, file)}
-		read.setQuota(fetchQuota(ctx, cfg, provider, file))
-		reads = append(reads, read)
+		account.observation.key = identityForQuota(provider, file)
+		groups, errQuota := fetchQuota(ctx, cfg, provider, file)
+		if errQuota != nil {
+			account.Error = errQuota.Error()
+			account.observation.temporary = temporaryQuotaFailure(errQuota)
+		} else if len(groups) > 0 {
+			// Groups stays an empty slice otherwise, never null.
+			account.Groups = groups
+			account.observation.at = time.Now()
+		}
+		doc.Accounts = append(doc.Accounts, account)
 	}
-	reads = append(reads, collectOpenCodeGoAccounts(ctx, cfg, &routing)...)
+
+	doc.Accounts = append(doc.Accounts, collectOpenCodeGoAccounts(ctx, cfg, &routing)...)
 
 	// Do not publish even the early observations of a truncated refresh.
 	if err := ctx.Err(); err != nil {
 		return usageDocument{}, err
 	}
 	cancel()
-	maxAge := cfg.lastGoodMaxAge()
-	present := make(map[string]bool, len(reads))
-	for i, read := range reads {
-		doc.Accounts = append(doc.Accounts, read.account)
-		if read.key == "" {
-			continue
-		}
-		present[read.key] = true
-		account := &doc.Accounts[i]
-		if account.Error == "" {
-			store.record(read.key, account.Groups, now)
-			paceStore.recordGroups(account.AuthIndex, account.Groups, read.observed, cfg.paceLookback())
-		} else if last, at, since, ok := store.fallback(read.key, now, maxAge); ok {
-			for j := range last {
-				last[j].Stale = true
-			}
-			account.Groups = last
-			account.Stale = true
-			account.LastGoodAt = at.UTC().Format(time.RFC3339)
-			account.StaleSince = since.UTC().Format(time.RFC3339)
+	for _, account := range doc.Accounts {
+		if len(account.Groups) > 0 {
+			paceStore.recordGroups(account.AuthIndex, account.Groups, account.observation.at, cfg.paceLookback())
 		}
 	}
-	store.prune(present, now, maxAge)
 	for provider := range unsupported {
 		doc.Unsupported = append(doc.Unsupported, provider)
 	}
@@ -326,13 +289,10 @@ func simpleGroup(id, label string, remaining float64, resetTime string) quotaGro
 	}
 }
 
-// errNoQuotaGroups reports a read that succeeded but carried no quota window.
-var errNoQuotaGroups = errors.New("no quota groups reported")
-
 // providerFailure describes an upstream refusal in a form safe to show a
 // client: a status code, never the response body.
 func providerFailure(status int) error {
-	return fmt.Errorf("provider API failed: %d", status)
+	return quotaHTTPError{status: status}
 }
 
 // rulesFor returns the window rules for a provider: the configured ones when
