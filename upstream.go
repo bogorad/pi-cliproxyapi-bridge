@@ -168,6 +168,8 @@ type authFile struct {
 	Failed        int    `json:"failed"`
 	LastRefresh   string `json:"last_refresh"`
 	UpdatedAt     string `json:"updated_at"`
+	// Decode only the public tier from the host's optional token metadata.
+	PlanType authPlan `json:"id_token,omitempty"`
 	// ID, Priority, Weight and NextRetryAfter feed the routing view: the
 	// host orders fill-first candidates by ID, picks the highest available
 	// priority tier, and skips credentials cooling down until NextRetryAfter.
@@ -175,6 +177,24 @@ type authFile struct {
 	Priority       *flexInt `json:"priority"`
 	Weight         *flexInt `json:"weight"`
 	NextRetryAfter string   `json:"next_retry_after"`
+}
+
+// authPlan discards unknown values and opaque tokens. An unexpected format
+// on one credential must not prevent quota reads for the others.
+type authPlan string
+
+func (p *authPlan) UnmarshalJSON(raw []byte) error {
+	*p = ""
+	var token struct {
+		Plan string `json:"plan_type"`
+	}
+	if err := json.Unmarshal(raw, &token); err == nil {
+		switch plan := strings.ToLower(strings.TrimSpace(token.Plan)); plan {
+		case "pro", "promax":
+			*p = authPlan(plan)
+		}
+	}
+	return nil
 }
 
 // flexInt decodes an integer the host may write as a number or a numeric

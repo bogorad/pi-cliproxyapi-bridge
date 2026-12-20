@@ -74,7 +74,7 @@ import (
 
 const (
 	pluginName    = "pi-bridge"
-	pluginVersion = "0.12.2"
+	pluginVersion = "0.12.3"
 
 	// pluginSchemaVersion is pinned rather than taken from the SDK, so an SDK
 	// bump never silently changes how the host talks to the plugin. 6 is the

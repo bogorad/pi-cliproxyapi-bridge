@@ -73,9 +73,10 @@ type usageAccount struct {
 	LastGoodAt string `json:"lastGoodAt,omitempty"`
 	StaleSince string `json:"staleSince,omitempty"`
 
-	// Priority, Weight and Routing are attached at serve time for contract
+	// PlanType, Priority, Weight and Routing are attached at serve time for contract
 	// v2 only; the cached document never carries them, so v1 stays
 	// byte-compatible.
+	PlanType string          `json:"planType,omitempty"`
 	Priority *int            `json:"priority,omitempty"`
 	Weight   *int64          `json:"weight,omitempty"`
 	Routing  *accountRouting `json:"routing,omitempty"`

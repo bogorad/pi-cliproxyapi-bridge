@@ -107,6 +107,12 @@ unmigrated client sees no change.
 **v2** adds a `cache` section (`updatedAt`, `stale`, `ttlMs`) and a `client`
 section (`keyHint`).
 
+On v2, Codex accounts can include `planType` (`pro` or `promax`). This
+comes from `id_token.plan_type` in the existing management auth-files
+response. Other token fields stay private. A missing or unrecognized tier
+leaves the field absent. The plan does not affect routing or the `weight`
+field.
+
 v2 also keeps quota through a failed read. When the quota read of an account
 fails (provider error, timeout, or no windows) after a good read, the account
 keeps the groups of that good read and gets `stale: true`, `lastGoodAt` (time
