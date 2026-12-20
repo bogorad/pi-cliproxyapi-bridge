@@ -365,6 +365,59 @@ func TestDecodeAntigravityModelsPreservesOrder(t *testing.T) {
 	}
 }
 
+func TestDecodeAntigravityModelsMissingFractionIsExhausted(t *testing.T) {
+	raw := []byte(`{
+		"gemini-3-flash": {"quotaInfo":{"resetTime":"2026-10-21T18:27:28Z"}},
+		"claude-opus-4-6-thinking": {"quotaInfo":{"resetTime":"2026-10-21T18:27:37Z"}},
+		"claude-sonnet-4-6": {"quotaInfo":{"resetTime":"2026-10-21T18:27:37Z"}},
+		"tab_flash_lite_preview": {"quotaInfo":{"remainingFraction":1}},
+		"chat_20706": {"quotaInfo":{"remainingFraction":1}}
+	}`)
+
+	models, err := decodeAntigravityModels(raw)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	groups := groupAntigravityModels(models)
+	for _, want := range []struct {
+		label     string
+		modelID   string
+		resetTime string
+	}{
+		{"Flash Models", "gemini-3-flash", "2026-10-21T18:27:28Z"},
+		{"Thinking Models", "claude-opus-4-6-thinking", "2026-10-21T18:27:37Z"},
+		{"Other Models", "claude-sonnet-4-6", "2026-10-21T18:27:37Z"},
+	} {
+		t.Run(want.label, func(t *testing.T) {
+			var group *quotaGroup
+			for i := range groups {
+				if groups[i].Label == want.label {
+					group = &groups[i]
+					break
+				}
+			}
+			if group == nil {
+				t.Fatalf("missing group %q", want.label)
+			}
+			if group.RemainingFraction != 0 {
+				t.Errorf("group fraction = %v, want 0", group.RemainingFraction)
+			}
+			if group.ResetTime != want.resetTime {
+				t.Errorf("group reset = %q, want %q", group.ResetTime, want.resetTime)
+			}
+			for _, model := range group.Models {
+				if model.ID == want.modelID {
+					if model.RemainingFraction != 0 || model.ResetTime != want.resetTime {
+						t.Errorf("exhausted model = %+v, want fraction 0 and reset %q", model, want.resetTime)
+					}
+					return
+				}
+			}
+			t.Errorf("missing exhausted model %q", want.modelID)
+		})
+	}
+}
+
 // The provider returns its catalogue in a different order on every call, so
 // group order must come from the plugin, not the payload.
 func TestAntigravityGroupOrderIsStable(t *testing.T) {
@@ -786,122 +839,5 @@ func TestAntigravityWeeklyGroupTreatsOmittedZeroAsExhausted(t *testing.T) {
 	}
 	if group.ResetTime != "2026-12-17T11:47:45Z" {
 		t.Fatalf("resetTime = %q, want 2026-12-17T11:47:45Z", group.ResetTime)
-	}
-}
-
-func TestFetchAntigravityQuotaAppendsWeeklySummary(t *testing.T) {
-	var sawSummaryUA string
-	var sawSummaryBody string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req apiCallRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Fatalf("decode api-call: %v", err)
-		}
-		switch req.URL {
-		case "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels":
-			_ = json.NewEncoder(w).Encode(apiCallResponse{
-				StatusCode: http.StatusOK,
-				Body:       `{"models":{"gemini-3-flash":{"displayName":"Gemini 3 Flash","quotaInfo":{"remainingFraction":0.98,"resetTime":"2026-12-12T03:58:24Z"}}}}`,
-			})
-		case "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary":
-			sawSummaryUA = req.Header["User-Agent"]
-			sawSummaryBody = req.Data
-			_ = json.NewEncoder(w).Encode(apiCallResponse{
-				StatusCode: http.StatusOK,
-				Body: `{"groups":[{"displayName":"Gemini Models","buckets":[` +
-					`{"bucketId":"gemini-weekly","window":"weekly","resetTime":"2026-12-17T11:47:45Z","remainingFraction":0.65},` +
-					`{"bucketId":"gemini-5h","window":"5h","resetTime":"2026-12-12T03:58:24Z","remainingFraction":0.98}]}]}`,
-			})
-		default:
-			t.Fatalf("unexpected url %q", req.URL)
-		}
-	}))
-	t.Cleanup(server.Close)
-
-	t.Setenv("PI_BRIDGE_TEST_MANAGEMENT_KEY", "test-key")
-	adv, err := json.Marshal(map[string]any{
-		"management_url":     server.URL + "/v0/management",
-		"management_key_env": "PI_BRIDGE_TEST_MANAGEMENT_KEY",
-	})
-	if err != nil {
-		t.Fatalf("marshal advanced: %v", err)
-	}
-	rawCfg, err := json.Marshal(map[string]string{"advanced": string(adv)})
-	if err != nil {
-		t.Fatalf("marshal config: %v", err)
-	}
-	cfg, err := parseConfig(rawCfg)
-	if err != nil {
-		t.Fatalf("parseConfig: %v", err)
-	}
-	groups, err := fetchAntigravityQuota(context.Background(), cfg, authFile{
-		AuthIndex: "ag-1",
-		Provider:  "antigravity",
-		ProjectID: "proj-123",
-	})
-	if err != nil {
-		t.Fatalf("fetchAntigravityQuota: %v", err)
-	}
-	if sawSummaryUA != defaultAntigravityUserAgent {
-		t.Fatalf("summary User-Agent = %q, want %q", sawSummaryUA, defaultAntigravityUserAgent)
-	}
-	if sawSummaryBody != `{"project":"proj-123"}` {
-		t.Fatalf("summary body = %q, want project payload", sawSummaryBody)
-	}
-	if len(groups) != 2 {
-		t.Fatalf("got %d groups (%+v), want flash-models + seven-day", len(groups), groups)
-	}
-	if groups[0].ID != "flash-models" || groups[1].ID != "seven-day" {
-		t.Fatalf("group ids = %q, %q; want flash-models, seven-day", groups[0].ID, groups[1].ID)
-	}
-	if groups[1].RemainingFraction != 0.65 {
-		t.Fatalf("seven-day remainingFraction = %v, want 0.65", groups[1].RemainingFraction)
-	}
-}
-
-func TestAntigravityUserAgentIsConfigurable(t *testing.T) {
-	var sawUA string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req apiCallRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Fatalf("decode api-call: %v", err)
-		}
-		if req.URL == "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary" {
-			sawUA = req.Header["User-Agent"]
-			_ = json.NewEncoder(w).Encode(apiCallResponse{
-				StatusCode: http.StatusOK,
-				Body:       `{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.7}]}]}`,
-			})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(apiCallResponse{
-			StatusCode: http.StatusOK,
-			Body:       `{"models":{}}`,
-		})
-	}))
-	t.Cleanup(server.Close)
-
-	t.Setenv("PI_BRIDGE_TEST_MANAGEMENT_KEY", "test-key")
-	adv, err := json.Marshal(map[string]any{
-		"management_url":         server.URL + "/v0/management",
-		"management_key_env":     "PI_BRIDGE_TEST_MANAGEMENT_KEY",
-		"antigravity_user_agent": " antigravity/cli/2.0.0 ",
-	})
-	if err != nil {
-		t.Fatalf("marshal advanced: %v", err)
-	}
-	rawCfg, err := json.Marshal(map[string]string{"advanced": string(adv)})
-	if err != nil {
-		t.Fatalf("marshal config: %v", err)
-	}
-	cfg, err := parseConfig(rawCfg)
-	if err != nil {
-		t.Fatalf("parseConfig: %v", err)
-	}
-	if _, err := fetchAntigravityQuota(context.Background(), cfg, authFile{AuthIndex: "ag-1", Provider: "antigravity"}); err != nil {
-		t.Fatalf("fetchAntigravityQuota: %v", err)
-	}
-	if sawUA != "antigravity/cli/2.0.0" {
-		t.Fatalf("User-Agent = %q, want antigravity/cli/2.0.0", sawUA)
 	}
 }

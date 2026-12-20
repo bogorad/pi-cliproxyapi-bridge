@@ -197,7 +197,8 @@ func TestLastGoodServedOnFailedRead(t *testing.T) {
 	}
 }
 
-// A read that runs past the caller's deadline is a failed read too.
+// An individual HTTP timeout allows fallback while the base refresh still
+// has time to read the other accounts.
 func TestLastGoodServedOnTimeout(t *testing.T) {
 	fake, cfg := newLGFake(t)
 	store := newLastGoodStore()
@@ -208,11 +209,12 @@ func TestLastGoodServedOnTimeout(t *testing.T) {
 	slow := codexOK(99)
 	slow.delay = 2 * time.Second
 	fake.setReply("c1", slow)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
+	saved := httpClient
+	httpClient = &http.Client{Timeout: 200 * time.Millisecond}
+	t.Cleanup(func() { httpClient = saved })
 	t1 := lgT0.Add(time.Minute)
 	// The auth-files read is quick; only the quota read times out.
-	doc, err := buildUsageWith(ctx, cfg, store, t1)
+	doc, err := buildUsageWith(context.Background(), cfg, store, t1)
 	if err != nil {
 		t.Fatalf("buildUsageWith: %v", err)
 	}

@@ -53,8 +53,9 @@ type paceSample struct {
 }
 
 type paceKey struct {
-	authIndex string
-	group     string
+	authIndex    string
+	group        string
+	weeklyBucket string // separate namespace from public group IDs
 }
 
 type paceHistory struct {
@@ -80,11 +81,13 @@ func (h *paceHistory) recordGroups(authIndex string, groups []quotaGroup, at tim
 			at:        at,
 			remaining: g.RemainingFraction,
 			resetAt:   parseResetTime(g.ResetTime),
-		}, lookback)
+		}, lookback, 0)
 	}
 }
 
-func (h *paceHistory) record(key paceKey, s paceSample, lookback time.Duration) {
+// record optionally snapshots pace while the accepted sample is still the
+// latest. A stale observation must never borrow a later refresh's forecast.
+func (h *paceHistory) record(key paceKey, s paceSample, lookback, minSpan time.Duration) *quotaPace {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -92,7 +95,7 @@ func (h *paceHistory) record(key paceKey, s paceSample, lookback time.Duration) 
 	if n := len(series); n > 0 {
 		last := series[n-1]
 		if !s.at.After(last.at) {
-			return
+			return nil
 		}
 		if windowReset(last, s) {
 			series = nil
@@ -109,6 +112,10 @@ func (h *paceHistory) record(key paceKey, s paceSample, lookback time.Duration) 
 		series = append([]paceSample(nil), series[drop:]...)
 	}
 	h.series[key] = series
+	if minSpan > 0 {
+		return computePace(series, minSpan)
+	}
+	return nil
 }
 
 // windowReset reports whether next belongs to a new window rather than the

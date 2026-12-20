@@ -1,16 +1,18 @@
 package main
 
 import (
+	"maps"
 	"sort"
 	"sync"
 )
 
 // usageRecord is the subset of the host's usage.handle payload the bridge
-// needs: which provider and model served the request and the token counters
-// reported for it.
+// needs: which provider, model and credential served the request and the
+// token counters reported for it.
 type usageRecord struct {
-	Provider string `json:"Provider"`
-	Model    string `json:"Model"`
+	Provider  string `json:"Provider"`
+	Model     string `json:"Model"`
+	AuthIndex string `json:"AuthIndex"`
 	// Alias, APIKey and SessionID feed the session ledger: the model name the
 	// client asked for, the client key that sent the request and its session.
 	Alias     string `json:"Alias"`
@@ -53,6 +55,10 @@ const tokenStatsMax = 1024
 var (
 	tokenStatsMu sync.Mutex
 	tokenStats   = map[tokenKey]*modelTokenUsage{}
+	// accountTokenStats holds total tokens per auth index, then per model.
+	// accountTokenPairs counts its entries against the same tokenStatsMax bound.
+	accountTokenStats = map[string]map[string]int64{}
+	accountTokenPairs int
 )
 
 func recordTokenUsage(rec usageRecord) {
@@ -83,20 +89,44 @@ func recordTokenUsage(rec usageRecord) {
 	entry.Cached += d.CachedTokens
 	// Reasoning tokens are part of the output count, so input plus output is the
 	// whole request when the host sends no total.
-	if d.TotalTokens > 0 {
-		entry.Total += d.TotalTokens
-	} else {
-		entry.Total += d.InputTokens + d.OutputTokens
+	total := d.TotalTokens
+	if total <= 0 {
+		total = d.InputTokens + d.OutputTokens
 	}
+	entry.Total += total
+	recordAccountTokens(rec.AuthIndex, rec.Model, total)
+}
+
+// recordAccountTokens must be called with tokenStatsMu held.
+func recordAccountTokens(authIndex, model string, total int64) {
+	if authIndex == "" || total <= 0 {
+		return
+	}
+	models := accountTokenStats[authIndex]
+	if _, ok := models[model]; !ok {
+		if accountTokenPairs >= tokenStatsMax {
+			return
+		}
+		if models == nil {
+			models = map[string]int64{}
+			accountTokenStats[authIndex] = models
+		}
+		accountTokenPairs++
+	}
+	models[model] += total
 }
 
 // tokenModelSnapshot returns the counters sorted by provider then model so the
-// payload order is stable between polls.
-func tokenModelSnapshot() []modelTokenUsage {
+// payload order is stable between polls. It also sets each account's Tokens
+// under the same lock, so one response never mixes two counter states.
+func tokenModelSnapshot(accounts []usageAccount) []modelTokenUsage {
 	tokenStatsMu.Lock()
 	out := make([]modelTokenUsage, 0, len(tokenStats))
 	for _, entry := range tokenStats {
 		out = append(out, *entry)
+	}
+	for i := range accounts {
+		accounts[i].Tokens = maps.Clone(accountTokenStats[accounts[i].AuthIndex])
 	}
 	// Sorted after unlocking, so recording never waits on a sort.
 	tokenStatsMu.Unlock()

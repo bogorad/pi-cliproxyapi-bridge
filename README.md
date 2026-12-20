@@ -4,6 +4,11 @@ A native CLIProxyAPI plugin that lets the Pi `pi-cliproxyapi` extension read
 cached provider quota using **the same ordinary API key it already uses for
 model calls** — no second key, no extra container.
 
+This deployment fork keeps `ModelRouter` disabled. It reports quota and
+model metadata while CLIProxyAPI handles inference routing. Build from
+this branch to retain OpenCode Go, Meta, Codex plan reporting and fallback
+to the last good base quota.
+
 ## Why resource routes
 
 CLIProxyAPI plugins can register two kinds of routes:
@@ -105,7 +110,9 @@ replace the sidecar without touching the client first.
 unmigrated client sees no change.
 
 **v2** adds a `cache` section (`updatedAt`, `stale`, `ttlMs`) and a `client`
-section (`keyHint`).
+section (`keyHint`). Starting with this fork's 0.13.0, request v2 for the
+Antigravity `seven-day` group. Both contracts share one refresh. The v1
+response keeps the upstream base groups.
 
 On v2, Codex accounts can include `planType` (`pro` or `promax`). This
 comes from `id_token.plan_type` in the existing management auth-files
@@ -113,23 +120,28 @@ response. Other token fields stay private. A missing or unrecognized tier
 leaves the field absent. The plan does not affect routing or the `weight`
 field.
 
-v2 also keeps quota through a failed read. When the quota read of an account
-fails (provider error, timeout, or no windows) after a good read, the account
-keeps the groups of that good read and gets `stale: true`, `lastGoodAt` (time
-of the good read), `staleSince` (first failed read after it), and `error` (the
-failure). Each of those groups has `stale: true`. A group whose `resetTime`
-has passed also gets `stale: true`; its `resetTime` stays. All these fields
-are omitted while reads succeed. The last good read is kept in memory only,
-for at most `last_good_max_age_seconds` (default one day), and is dropped when
-the account leaves auth-files or the plugin config changes. A first failed
-read stays an error with no groups. v1 does not get these groups or fields: a
-failed read there is an error with no groups, as before.
+When a base quota read fails, v2 can return that account's last good base
+groups. The account carries `stale: true`, `lastGoodAt`, `staleSince` and
+the current `error`. Each reused group carries `stale: true`. The plugin
+keeps the groups in memory for up to `last_good_max_age_seconds` (default
+one day). Removing the account or changing the configuration clears them.
+On the first failure without a stored reading, the account has an error
+and empty base groups. V1 always returns that form on a base read failure.
+
+The 60-second base deadline covers all providers, including OpenCode Go.
+An individual provider timeout allows fallback. If the whole refresh
+times out, the bridge returns HTTP 502 and discards the partial results
+before updating quota history or requesting weekly summaries.
 
 `usage` on v2 also carries `models`: per-provider, per-model token totals
 (`input`, `output`, `reasoning`, `cached`, `total`) collected from the proxy's
 `usage.handle` records. The totals count up from plugin load, so a client diffs
 two snapshots to get usage over a period, the same way it diffs request counters.
 The field is left out until the first record arrives.
+
+Each account on v2 also carries `tokens`: model id to cumulative `total` tokens
+for that credential since plugin load, counted the same way as `models`. The
+field is left out until the account has token usage.
 
 `usage` on v2 adds a `pace` object to every quota group with enough history:
 
@@ -298,7 +310,7 @@ not have carries a null percent and is omitted rather than reported as full.
 | --- | --- |
 | `claude` | from the `limits` array (see above) |
 | `codex` | `primary-window`, `secondary-window` |
-| `antigravity` | `pro-models`, `flash-models`, `thinking-models`, `other-models`, `seven-day` ("7d Weekly") |
+| `antigravity` | `pro-models`, `flash-models`, `thinking-models`, `other-models`; optional `seven-day` ("7d Weekly", v2 only) |
 | `github-copilot` | `premium-requests` |
 | `xai` | `seven-day` ("7d Weekly") |
 | `meta` | `usage-window`, `seven-day` ("7d Weekly") |
@@ -391,6 +403,44 @@ applies any per-key `proxy-url`.
 - `monthly` requires a whole number `0..100`; missing or invalid values fail
   the account read and trigger the last-good fallback rather than reporting full.
 
+### Antigravity weekly quota
+
+Both contracts keep the 5-hour groups from `fetchAvailableModels` or its
+project fallback (`retrieveUserQuota`). A successful summary never hides a
+base read error. After all providers' base reads, the plugin spends at most
+two seconds total on optional summaries. If a summary fails, times out, is
+skipped or has no usable weekly data, v2 omits that group for this refresh.
+A missing weekly group means the weekly allowance is unknown. A fresh
+weekly reading can accompany stale 5-hour groups. Check each group's
+`stale` flag. The bridge never replays an earlier weekly reading on
+summary failure.
+
+For each attempted account the plugin calls
+`POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
+through `/api-call` with `$TOKEN$` and folds its `weekly` buckets (such as
+`gemini-weekly` and `3p-weekly`) into a `seven-day` ("7d Weekly") group whose
+`remainingFraction` is the lowest weekly bucket remaining (with individual
+weekly buckets preserved in `models[]`). For equal fractions the earliest
+known reset instant wins, then the stable bucket ID if available. The fraction
+and reset always come from the same bucket. Explicit fractions are clamped to
+`[0, 1]`; an invalid reset is unknown. An omitted `remainingFraction` means
+`0` (exhausted) only with a valid RFC 3339 `resetTime`; otherwise the bucket
+is ignored.
+
+Weekly `pace` uses the history of the bucket supplying that fraction and
+reset, not the history of the displayed minimum. Each distinct upstream
+bucket is sampled even while another is limiting. If the limiter changes,
+its own forecast appears only with sufficient history, a valid reset and a
+unique bucket ID. The forecast stays with that refresh in the cache.
+After a group's reset time passes, v2 marks it stale and omits the forecast.
+
+If the weekly group is missing, check for a denied (`403`), throttled (`429`),
+malformed or weekly-empty summary. Google can also gate Gemini buckets by
+client version. Set `antigravity_user_agent` in the advanced JSON to a supported
+`antigravity/cli/<ver>` or `antigravity/hub/<ver>` if those buckets disappear.
+The override is trimmed and applies only to the summary, not the model or
+project read.
+
 ### When a provider changes shape
 
 Providers move these fields without warning — that `limits` migration silently
@@ -429,12 +479,9 @@ built-in rules entirely.
 
 ## Model family aliases
 
-A client may ask for a model family instead of a version — `opus`, `sonnet`,
-`haiku`, `fable`, `gpt-astra`, `gpt-sol`, `gpt-terra`, `gpt-luna` — and gets the
-newest model of that family registered on any credential. The plugin registers
-a model router, so this works for every client, not only Pi: a request for
-`haiku` is routed to `claude-haiku-5-5` through the normal `claude` provider
-path, with the usual priorities and session affinity.
+The v2 catalogue lists family aliases such as `opus`, `haiku` and
+`gpt-sol`. The usage endpoint can resolve an alias for its routing
+estimate. This build leaves inference requests with CLIProxyAPI.
 
 Each alias is an anchored pattern over the registered model ids
 (`host.auth.models`); every capture group is a version component and the
@@ -447,20 +494,14 @@ highest version wins, a missing minor version counting as `0`:
 
 Suffixed variants (`claude-opus-5-5-thinking`, `gpt-6.2-sol-mini`) never match.
 When two providers register the same newest model, the one earlier in
-`provider_preference` wins. An alias that matches nothing is not published and
-not routed. A name the host registers as a model id is that model, never an
+`provider_preference` wins. An alias that matches nothing is omitted. A name the host registers as a model id is that model, never an
 alias, even if it is also configured as one. Patterns are matched against the
-id without a `<provider>/` prefix, but the route and the catalogue always use
+id without a `<provider>/` prefix, but the catalogue always uses
 the id exactly as registered (the unprefixed one when both exist).
 
-The model list is refreshed in the background: a copy is used as is for 60 s,
-then served while one refresh runs; after a failed refresh the next attempt
-waits 10 s, and a copy older than 5 minutes is never used, so a retired model
-stops being routed within 5 minutes. With no usable copy an alias request waits
-at most 1 s and is then left to the host's normal routing. A request for any
-other name costs the router one map lookup: no lock, no host call and no
-decoding of the request body. `well-known` v2 takes its `aliases` from the
-same list per request, so the catalogue never disagrees with the router.
+The plugin refreshes the model list in the background after 60 seconds.
+It retries failed refreshes after 10 seconds and drops entries older than
+five minutes.
 
 `aliases` in the advanced JSON adds or overrides an alias; an empty pattern
 switches one off:
@@ -473,9 +514,8 @@ switches one off:
 An invalid pattern makes the configuration invalid, like malformed advanced
 JSON, and so does an alias named after a protected model: the decision plugin's
 `pplx-decider`, `pplx-decider-flash` and `lingdt-decision-fast`, plus any listed
-in `protected_models`. The host takes the first router that claims a request, so
-such an alias would steal that traffic. Not to be confused with `model_aliases`, which maps a proxy id onto a
-models.dev entry for metadata.
+in `protected_models`. The separate `model_aliases` setting maps a proxy model
+ID to a models.dev entry for metadata.
 
 ## Configuration
 
@@ -490,7 +530,7 @@ plugins:
       enabled: true
       priority: 3
       store:
-        version: 0.7.0
+        version: 0.13.0
       allow_all_api_keys: true      # off = only ticked keys may read quota
       show_extra_analytics: false   # requires CPA Manager Plus
 ```
@@ -528,7 +568,7 @@ Leave `advanced` empty unless a URL, secret source, or cache TTL must differ:
 | `capabilities_ttl_seconds` | `300` |
 | `last_good_max_age_seconds` | `86400` (how long a last good quota read is served while reads fail; negative turns it off) |
 | `xai_client_version` | `1.0.13` (sent as `x-grok-client-version`) |
-| `antigravity_user_agent` | `antigravity/cli/1.5.29` (sent as `User-Agent` on `retrieveUserQuotaSummary`) |
+| `antigravity_user_agent` | `antigravity/cli/1.5.29` (also for blank input; summary `User-Agent` only) |
 | `pace_lookback_minutes` | `60` (quota history the burn rate is fitted over) |
 | `pace_min_minutes` | `15` (shortest history a `pace` is published for; capped at the lookback) |
 | `aliases` | built-in family aliases; adds, overrides, or (with `""`) disables one |
@@ -597,35 +637,10 @@ that has keeps working against a server that still runs the sidecar.
 
 ## Install
 
-The plugin is not in the official CLIProxyAPI store yet, so point your instance
-at this repository's own registry. Add to `config.yaml`:
-
-```yaml
-plugins:
-  enabled: true
-  dir: "/CLIProxyAPI/plugins"
-  store-sources:
-    - https://raw.githubusercontent.com/abix5/pi-cliproxyapi-bridge/main/registry.json
-```
-
-`pi-bridge` then appears in the management panel under **Plugins → Store**, with
-the usual install and update buttons.
-
-To install by hand instead, download the release archive and unpack the shared
-object into the plugins directory:
-
-```bash
-VERSION=0.7.0
-curl -sSLO https://github.com/abix5/pi-cliproxyapi-bridge/releases/download/v$VERSION/pi-bridge_${VERSION}_linux_amd64.zip
-curl -sSLO https://github.com/abix5/pi-cliproxyapi-bridge/releases/download/v$VERSION/checksums.txt
-sha256sum -c checksums.txt
-unzip -j pi-bridge_${VERSION}_linux_amd64.zip -d /path/to/CLIProxyAPI/plugins/
-mv /path/to/CLIProxyAPI/plugins/pi-bridge.so \
-   /path/to/CLIProxyAPI/plugins/pi-bridge-v$VERSION.so
-```
-
-The versioned filename matters — see [Deploy](#deploy-without-restarting-cliproxyapi).
-Then enable it:
+Build this fork from source using the [build instructions](#build). The
+upstream registry points to upstream releases. Copy the versioned shared
+object into the host's plugin directory for the target platform. Select the
+matching version in the plugin configuration.
 
 ```yaml
 plugins:
@@ -634,16 +649,12 @@ plugins:
       enabled: true
       priority: 3
       store:
-        version: 0.7.0
+        version: 0.13.0
       allow_all_api_keys: true
 ```
 
-Verify with any ordinary API key:
-
-```bash
-curl -H "Authorization: Bearer <api key>" \
-  https://your-proxy.example.com/v0/resource/plugins/pi-bridge/capabilities
-```
+Use an ordinary client key to check the version reported by
+`GET /v0/resource/plugins/pi-bridge/capabilities`.
 
 ## Build
 
@@ -663,9 +674,9 @@ For an arm64 CLIProxyAPI image, build with `PLATFORM=linux/arm64 ./build.sh`.
 Building for a platform other than the Docker host's needs QEMU/binfmt
 emulation.
 
-## Rollout gate: request body limit
+## Request body limit for builds with model routing
 
-Do not load this plugin on a production proxy until CLIProxyAPI v8 has a
+This branch disables the model router. Before enabling it, configure a
 nonzero `server.max-request-body-bytes` in `config.yaml` (the default `0` is
 unlimited). The host clones and serializes the request body and allocates a
 native buffer for the plugin call before the plugin can decline the request,
@@ -699,7 +710,7 @@ Two things govern whether a new build is picked up:
 
 ```bash
 # 1. copy the new artifact alongside the current one
-scp dist/pi-bridge-v0.7.1.so root@host:/root/projects/llm-proxy/CLIProxyAPI/plugins/
+scp dist/pi-bridge-v0.13.0.so root@host:/root/projects/llm-proxy/CLIProxyAPI/plugins/
 
 # 2. point store.version at it (an actual edit, not a touch)
 ```
@@ -712,7 +723,7 @@ plugins:
   configs:
     pi-bridge:
       store:
-        version: 0.6.6
+        version: 0.12.3
 ```
 
 Confirm the swap in the logs:

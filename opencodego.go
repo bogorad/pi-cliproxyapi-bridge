@@ -174,21 +174,16 @@ func fetchOpenCodeGoQuota(ctx context.Context, cfg pluginConfig, authIndex, usag
 	return parseOpenCodeGoUsage(resp.Body)
 }
 
-func collectOpenCodeGoAccounts(
-	ctx context.Context,
-	cfg pluginConfig,
-	store *lastGoodStore,
-	now time.Time,
-	maxAge time.Duration,
-	present map[string]bool,
-	routing *routingSnapshot,
-) []usageAccount {
+func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *routingSnapshot) []baseQuotaRead {
+	if ctx.Err() != nil {
+		return nil
+	}
 	providers, err := cfg.fetchOpenAICompatibility(ctx)
 	if err != nil || len(providers) == 0 {
 		return nil
 	}
 
-	var accounts []usageAccount
+	var reads []baseQuotaRead
 	for _, provider := range providers {
 		usageURL, ok := openCodeGoUsageURL(provider.BaseURL)
 		if !ok {
@@ -196,7 +191,7 @@ func collectOpenCodeGoAccounts(
 		}
 		baseName := firstNonEmpty(strings.TrimSpace(provider.Name), strings.TrimSpace(provider.Prefix), openCodeGoProvider)
 		if provider.Disabled {
-			accounts = append(accounts, usageAccount{
+			reads = append(reads, baseQuotaRead{account: usageAccount{
 				Provider:  openCodeGoProvider,
 				Account:   baseName,
 				Label:     baseName,
@@ -204,12 +199,15 @@ func collectOpenCodeGoAccounts(
 				Disabled:  true,
 				Supported: true,
 				Groups:    []quotaGroup{},
-			})
+			}})
 			continue
 		}
 
 		totalKeys := len(provider.APIKeyEntries)
 		for i, entry := range provider.APIKeyEntries {
+			if ctx.Err() != nil {
+				return nil
+			}
 			authIndex := strings.TrimSpace(entry.AuthIndex)
 			if authIndex == "" {
 				continue
@@ -240,30 +238,10 @@ func collectOpenCodeGoAccounts(
 				Name:      baseName,
 				Account:   label,
 			})
-			present[key] = true
-
-			groups, errQuota := fetchOpenCodeGoQuota(ctx, cfg, authIndex, usageURL)
-			if errQuota == nil && len(groups) == 0 {
-				errQuota = errNoQuotaGroups
-			}
-			if errQuota == nil {
-				account.Groups = groups
-				store.record(key, groups, now)
-				paceStore.recordGroups(authIndex, groups, now, cfg.paceLookback())
-			} else {
-				account.Error = errQuota.Error()
-				if last, at, since, ok := store.fallback(key, now, maxAge); ok {
-					for j := range last {
-						last[j].Stale = true
-					}
-					account.Groups = last
-					account.Stale = true
-					account.LastGoodAt = at.UTC().Format(time.RFC3339)
-					account.StaleSince = since.UTC().Format(time.RFC3339)
-				}
-			}
-			accounts = append(accounts, account)
+			read := baseQuotaRead{account: account, key: key}
+			read.setQuota(fetchOpenCodeGoQuota(ctx, cfg, authIndex, usageURL))
+			reads = append(reads, read)
 		}
 	}
-	return accounts
+	return reads
 }

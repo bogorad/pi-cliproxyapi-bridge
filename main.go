@@ -74,7 +74,7 @@ import (
 
 const (
 	pluginName    = "pi-bridge"
-	pluginVersion = "0.12.3"
+	pluginVersion = "0.13.0"
 
 	// pluginSchemaVersion is pinned rather than taken from the SDK, so an SDK
 	// bump never silently changes how the host talks to the plugin. 6 is the
@@ -544,7 +544,8 @@ func handleUsage(st *pluginState, client authenticatedClient, query url.Values, 
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	// Waiters share the base and optional phases, plus a margin for assembly.
+	ctx, cancel := context.WithTimeout(context.Background(), baseQuotaBudget+weeklyBudget+time.Second)
 	defer cancel()
 
 	// Concurrent misses share one build; each caller then attaches its own
@@ -552,24 +553,24 @@ func handleUsage(st *pluginState, client authenticatedClient, query url.Values, 
 	// The routing inputs are cached with the bytes of the refresh that read
 	// them, so a reader never pairs a body with another refresh's routing.
 	encoded, meta, storedAt, err := usageCache.getOrBuildWithMeta(ctx, cacheKey, ttl, func() ([]byte, any, error) {
-		doc, err := usageBuilder(ctx, cfg)
+		doc, err := usageBuilder(ctx, st)
 		if err != nil {
 			return nil, nil, err
 		}
 		encoded, err := json.Marshal(doc)
-		return encoded, doc.routing, err
+		return encoded, doc.usageMetadata, err
 	})
 	if err != nil {
 		return okEnvelope(jsonResponse(http.StatusBadGateway, map[string]string{"error": "upstream usage is unavailable"}))
 	}
-	extras.routing, _ = meta.(routingSnapshot)
+	extras.usageMetadata, _ = meta.(usageMetadata)
 	return okEnvelope(rawJSONResponse(http.StatusOK,
 		shapeForContract(encoded, contract, client, storedAt, ttl, extras), contract))
 }
 
 // usageBuilder reads the upstream quota document; tests wrap it.
-var usageBuilder = func(ctx context.Context, cfg pluginConfig) (usageDocument, error) {
-	return buildUsageWith(ctx, cfg, currentState().lastGood, time.Now())
+var usageBuilder = func(ctx context.Context, st *pluginState) (usageDocument, error) {
+	return buildUsageWith(ctx, st.cfg, st.lastGood, time.Now())
 }
 
 // usageExtras carries what contract v2 attaches per request, outside the
@@ -580,8 +581,7 @@ type usageExtras struct {
 	paceMinSpan time.Duration
 	// session is the requesting session's binding, nil when not asked for.
 	session *sessionBinding
-	// routing is the routing inputs of the refresh that produced the body.
-	routing routingSnapshot
+	usageMetadata
 	// model is the routed model the request asked about, alias resolved;
 	// empty for a provider-level routing estimate.
 	model string
@@ -599,9 +599,10 @@ func shapeForContract(encoded []byte, contract int, client authenticatedClient, 
 	if err := json.Unmarshal(encoded, &doc); err != nil {
 		return encoded
 	}
-	markPassedResets(&doc, time.Now())
+	now := time.Now()
+	markPassedResets(&doc, now)
 	doc.Client = &clientIdentity{KeyHint: client.KeyHint}
-	doc.Models = tokenModelSnapshot()
+	doc.Models = tokenModelSnapshot(doc.Accounts)
 	doc.Cache = &cacheInfo{
 		UpdatedAt: storedAt.UTC().Format(time.RFC3339),
 		Stale:     false,
@@ -610,7 +611,18 @@ func shapeForContract(encoded []byte, contract int, client authenticatedClient, 
 	if extras.paceMinSpan > 0 {
 		attachPace(&doc, paceStore, extras.paceMinSpan)
 	}
-	attachRouting(&doc, extras.routing, time.Now(), extras.model)
+	for i := range doc.Accounts {
+		a := &doc.Accounts[i]
+		if g, ok := extras.weekly[a.AuthIndex]; ok && a.Provider == "antigravity" {
+			// A cached weekly forecast ends at the same reset as its bucket.
+			if resetPassed(g.ResetTime, now) {
+				g.Stale = true
+				g.Pace = nil
+			}
+			a.Groups = append(a.Groups, g)
+		}
+	}
+	attachRouting(&doc, extras.routing, now, extras.model)
 	doc.Session = extras.session
 
 	patched, err := json.Marshal(doc)
