@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -207,5 +209,204 @@ func TestBuildUsageOpenCodeGoMultipleKeysAndAmbiguousIdentity(t *testing.T) {
 	acc2 := doc2.Accounts[1]
 	if acc2.Error == "" || len(acc2.Groups) != 0 || acc2.observation.key != (quotaIdentity{}) {
 		t.Fatalf("ambiguous account[1] = %+v", acc2)
+	}
+}
+
+func TestBuildUsageOpenCodeGoV8PrefersNativeCredentials(t *testing.T) {
+	var pluginActive, alternatePlugin atomic.Bool
+	pluginActive.Store(true)
+	var nativeReads, nativeFallbacks, compatReads, quotaStatus atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-management-key" {
+			t.Error("missing management authorization")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v8/management/credentials":
+			files := []authFile{{Provider: "openai-compatible-opencode-go", AuthIndex: "compat"}}
+			if pluginActive.Load() {
+				pluginID := openCodeGoPluginID
+				if alternatePlugin.Load() {
+					pluginID = "another-quota-plugin"
+				}
+				files = append(files, authFile{
+					Provider: openCodeGoProvider, ID: "native-id", Label: "Personal",
+					AuthIndex: "native+index", SupportsQuota: true, QuotaPluginID: pluginID,
+				})
+			}
+			_ = json.NewEncoder(w).Encode(authFilesResponse{Files: files})
+		case "GET /v8/management/config/routing/strategy":
+			_, _ = fmt.Fprint(w, `"fill-first"`)
+		case "GET /v8/management/config/api-keys/openai-compatibility":
+			_, _ = fmt.Fprint(w, `[{"name":"opencode-go","base-url":"https://opencode.ai/zen/go/v1","keys":[
+				{"auth_index":"compat","api-key":"provider-secret"},{"auth_index":"compat"}]}]`)
+		case "GET /v8/management/plugins/opencode-go-cliproxyapi/quota",
+			"GET /v8/management/plugins/another-quota-plugin/quota":
+			nativeReads.Add(1)
+			if got := r.URL.Query().Get("auth_index"); got != "native+index" {
+				t.Errorf("auth_index = %q", got)
+			}
+			if status := quotaStatus.Load(); status != 0 {
+				http.Error(w, "provider-secret", int(status))
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"subscription":{"plan":"Go"},"groups":[{"displayName":"OpenCode Go","buckets":[
+				{"window":"monthly","remainingFraction":0.65,"resetTime":"2099-01-10T01:00:00+01:00"},
+				{"window":"rolling","remainingFraction":0},{"window":"weekly","remainingFraction":null}]}]}`)
+		case "POST /v8/management/requests/api-call":
+			var req apiCallRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode compatibility request: %v", err)
+			}
+			switch req.AuthIndex {
+			case "native+index":
+				nativeFallbacks.Add(1)
+			case "compat":
+				compatReads.Add(1)
+			default:
+				t.Errorf("unexpected fallback auth index %q", req.AuthIndex)
+			}
+			if req.Header["Authorization"] != "Bearer $TOKEN$" ||
+				req.Method != http.MethodGet || req.URL != "https://opencode.ai/inference/go/v1/usage" {
+				t.Errorf("incorrect compatibility request: %+v", req)
+			}
+			_ = json.NewEncoder(w).Encode(apiCallResponse{StatusCode: 200, Body: `{"usage":{"monthly":{"percent":30}}}`})
+		default:
+			t.Errorf("unexpected management request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("TEST_MGMT_KEY", "test-management-key")
+	cfg := defaultConfig()
+	cfg.advanced.ManagementURL = srv.URL + managementV8
+	cfg.advanced.ManagementKeyEnv = "TEST_MGMT_KEY"
+
+	build := func(wantIndex string) usageAccount {
+		t.Helper()
+		doc, err := buildUsage(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.Accounts) != 1 || len(doc.Unsupported) != 0 || doc.Accounts[0].AuthIndex != wantIndex ||
+			doc.Accounts[0].Provider != openCodeGoProvider || doc.routing.strategy != routingFillFirst {
+			t.Fatalf("unexpected usage: %+v", doc)
+		}
+		raw, err := json.Marshal(doc)
+		if err != nil || strings.Contains(string(raw), "provider-secret") {
+			t.Fatal("usage output did not safely encode the account")
+		}
+		return doc.Accounts[0]
+	}
+
+	got := build("native+index")
+	if len(got.Groups) != 2 || got.Groups[0].ID != "rolling-window" || got.Groups[0].RemainingFraction != 0 ||
+		got.Groups[1].ID != "monthly" || got.Groups[1].RemainingFraction != 0.65 || got.Groups[1].ResetTime != "2099-01-10T00:00:00Z" {
+		t.Fatalf("unexpected native quota: %+v", got.Groups)
+	}
+	if nativeFallbacks.Load() != 0 || compatReads.Load() != 0 {
+		t.Fatal("usage passthrough was called after successful native quota")
+	}
+	quotaStatus.Store(http.StatusBadGateway)
+	if got := build("native+index"); got.Error != "" || len(got.Groups) != 1 || got.Groups[0].RemainingFraction != 0.7 {
+		t.Fatalf("unexpected fixed-endpoint fallback quota: %+v", got)
+	}
+
+	alternatePlugin.Store(true)
+	if got := build("native+index"); got.Error != "upstream returned status 502" || len(got.Groups) != 0 {
+		t.Fatalf("unexpected fallback for another plugin: %+v", got)
+	}
+	alternatePlugin.Store(false)
+	quotaStatus.Store(http.StatusUnauthorized)
+	if got := build("native+index"); got.Error != "upstream returned status 401" || len(got.Groups) != 0 {
+		t.Fatalf("unexpected fallback for unauthorized read: %+v", got)
+	}
+	if nativeReads.Load() != 4 || nativeFallbacks.Load() != 1 || compatReads.Load() != 0 {
+		t.Fatalf("unexpected reads with plugin active: native %d, fixed endpoint %d, compatibility %d",
+			nativeReads.Load(), nativeFallbacks.Load(), compatReads.Load())
+	}
+
+	pluginActive.Store(false)
+	if got := build("compat"); len(got.Groups) != 1 || got.Groups[0].RemainingFraction != 0.7 || compatReads.Load() != 1 {
+		t.Fatalf("unexpected v8 compatibility quota: %+v", got)
+	}
+}
+
+func TestManagementRouteFamiliesAndResponseShapes(t *testing.T) {
+	tests := []struct {
+		name        string
+		configured  string
+		legacy      bool
+		unsupported bool
+	}{
+		{"v8", managementV8, false, false},
+		{"configured v0", managementV0, true, false},
+		{"server without v8", managementV8, true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.unsupported && strings.HasPrefix(r.URL.Path, "/edge"+managementV8) {
+					http.NotFound(w, r)
+					return
+				}
+				if r.URL.Path == "/edge/v1/models" {
+					if r.Header.Get("Authorization") != "Bearer test-client-key" {
+						t.Error("model read used the wrong authorization")
+					}
+					_, _ = fmt.Fprint(w, `{"data":[{"id":"test-model"}]}`)
+					return
+				}
+				w.Header().Set("X-CPA-VERSION", "8.1.33")
+				if r.Header.Get("Authorization") != "Bearer test-management-key" {
+					t.Error("management read used the wrong authorization")
+				}
+				route := "GET /edge" + managementV8
+				keysPath, versionPath, downloadPath := "/config/access/api-keys", "/server/latest-version", "/credentials/download"
+				keysBody := `["test-client-key"]`
+				if tt.legacy {
+					route = "GET /edge" + managementV0
+					keysPath, versionPath, downloadPath = "/api-keys", "/latest-version", "/auth-files/download"
+					keysBody = `{"api-keys":["test-client-key"]}`
+				}
+				switch r.Method + " " + r.URL.Path {
+				case route + keysPath:
+					_, _ = fmt.Fprint(w, keysBody)
+				case route + versionPath:
+					_, _ = fmt.Fprint(w, `{}`)
+				case route + downloadPath:
+					if r.URL.Query().Get("name") != "test+name.json" {
+						t.Errorf("incorrect encoded filename: %s", r.URL.RawQuery)
+					}
+					_, _ = fmt.Fprint(w, `{"dca_token":"dca:test-token"}`)
+				case "GET /edge" + managementV8 + "/config/routing/strategy":
+					// A missing setting on a v8 server is a valid default.
+					http.NotFound(w, r)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			t.Setenv("TEST_MGMT_KEY", "test-management-key")
+			cfg := defaultConfig()
+			cfg.advanced.ManagementURL = srv.URL + "/edge" + tt.configured
+			cfg.advanced.ManagementKeyEnv = "TEST_MGMT_KEY"
+			ctx := context.Background()
+
+			if got, err := cfg.fetchModels(ctx); err != nil || len(got) != 1 || got[0].ID != "test-model" {
+				t.Fatalf("fetchModels: %v, %v", got, err)
+			}
+			if got, err := cfg.cpaVersion(ctx); err != nil || got != "8.1.33" {
+				t.Fatalf("cpaVersion: %q, %v", got, err)
+			}
+			if _, err := cfg.metaDCAToken(ctx, "test+name.json"); err != nil {
+				t.Fatalf("metaDCAToken: %v", err)
+			}
+			if !tt.legacy && cfg.fetchRoutingStrategy(ctx) != routingRoundRobin {
+				t.Fatal("missing v8 routing strategy did not default to round-robin")
+			}
+		})
 	}
 }

@@ -8,15 +8,87 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	openCodeGoProvider  = "opencode-go"
-	openCodeGoUsagePath = "/inference/go/v1/usage"
+	openCodeGoProvider = "opencode-go"
+	openCodeGoPluginID = "opencode-go-cliproxyapi"
+	openCodeGoQuotaURL = "https://opencode.ai/inference/go/v1/usage"
 )
+
+type openCodeGoQuotaBucket struct {
+	Window            string   `json:"window"`
+	RemainingFraction *float64 `json:"remainingFraction"`
+	ResetTime         string   `json:"resetTime"`
+}
+
+var quotaPluginIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
+func openCodeGoPluginCredential(file authFile) bool {
+	provider := normalizeProvider(firstNonEmpty(file.Provider, file.Type))
+	return provider == openCodeGoProvider && file.SupportsQuota &&
+		quotaPluginIDPattern.MatchString(file.QuotaPluginID) && strings.TrimSpace(file.AuthIndex) != ""
+}
+
+func fetchOpenCodeGoPluginQuota(ctx context.Context, cfg pluginConfig, file authFile) ([]quotaGroup, error) {
+	var payload struct {
+		Groups []struct {
+			Buckets []openCodeGoQuotaBucket `json:"buckets"`
+		} `json:"groups"`
+	}
+	target := "/plugins/" + file.QuotaPluginID + "/quota?auth_index=" + url.QueryEscape(file.AuthIndex)
+	if err := cfg.getManagementJSON(ctx, "", target, &payload, nil); err != nil {
+		var status quotaHTTPError
+		if errors.As(err, &status) {
+			// OpenCode Go 0.2.5 appends /usage to its inference base.
+			// The host returns 502 when that plugin cannot fetch quota.
+			if status.status == http.StatusBadGateway && file.QuotaPluginID == openCodeGoPluginID && openCodeGoPluginCredential(file) {
+				return fetchOpenCodeGoQuota(ctx, cfg, file.AuthIndex)
+			}
+			return nil, status
+		}
+		// Network and decoder errors can contain the credential index or
+		// names from the upstream payload.
+		return nil, errors.New("OpenCode Go plugin quota request failed")
+	}
+	buckets := make(map[string]openCodeGoQuotaBucket)
+	for _, group := range payload.Groups {
+		for _, bucket := range group.Buckets {
+			switch bucket.Window {
+			case "rolling", "weekly", "monthly":
+				if _, exists := buckets[bucket.Window]; exists {
+					return nil, errors.New("OpenCode Go plugin returned duplicate quota windows")
+				}
+				buckets[bucket.Window] = bucket
+			}
+		}
+	}
+
+	var groups []quotaGroup
+	for _, window := range []struct{ name, id, label string }{
+		{"rolling", "rolling-window", "Rolling Window"},
+		{"weekly", "seven-day", "7d Weekly"},
+		{"monthly", "monthly", "Monthly"},
+	} {
+		bucket := buckets[window.name]
+		if bucket.RemainingFraction == nil || *bucket.RemainingFraction < 0 || *bucket.RemainingFraction > 1 {
+			continue
+		}
+		reset := normalizeOpenCodeGoReset(bucket.ResetTime)
+		if bucket.ResetTime != "" && reset == "" {
+			continue
+		}
+		groups = append(groups, simpleGroup(window.id, window.label, *bucket.RemainingFraction, reset))
+	}
+	if len(groups) == 0 {
+		return nil, noQuotaReading("OpenCode Go plugin returned no usable quota")
+	}
+	return groups, nil
+}
 
 type openCodeGoUsageResponse struct {
 	Usage *openCodeGoUsage `json:"usage"`
@@ -49,7 +121,7 @@ func openCodeGoUsageURL(baseURL string) (string, bool) {
 		p != "/zen/go" && !strings.HasPrefix(p, "/zen/go/") {
 		return "", false
 	}
-	return "https://opencode.ai" + openCodeGoUsagePath, true
+	return openCodeGoQuotaURL, true
 }
 
 func isOpenCodeGoRateLimited(status string) bool {
@@ -154,11 +226,11 @@ func parseOpenCodeGoUsage(body string) ([]quotaGroup, error) {
 // fetchOpenCodeGoQuota reads OpenCode Go usage through management /api-call
 // with $TOKEN$, so raw API keys never enter the plugin and CLIProxyAPI applies
 // the entry's configured proxy-url.
-func fetchOpenCodeGoQuota(ctx context.Context, cfg pluginConfig, authIndex, usageURL string) ([]quotaGroup, error) {
+func fetchOpenCodeGoQuota(ctx context.Context, cfg pluginConfig, authIndex string) ([]quotaGroup, error) {
 	resp, err := cfg.managementAPICall(ctx, apiCallRequest{
 		AuthIndex: authIndex,
 		Method:    http.MethodGet,
-		URL:       usageURL,
+		URL:       openCodeGoQuotaURL,
 		Header: map[string]string{
 			"Authorization": "Bearer $TOKEN$",
 			"Accept":        "application/json",
@@ -174,21 +246,33 @@ func fetchOpenCodeGoQuota(ctx context.Context, cfg pluginConfig, authIndex, usag
 	return parseOpenCodeGoUsage(resp.Body)
 }
 
-func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *routingSnapshot) []usageAccount {
-	if ctx.Err() != nil {
-		return nil
-	}
+func openCodeGoCompatProviders(ctx context.Context, cfg pluginConfig) ([]openAICompatProvider, map[string]bool) {
 	providers, err := cfg.fetchOpenAICompatibility(ctx)
-	if err != nil || len(providers) == 0 {
-		return nil
+	if err != nil {
+		return nil, nil
 	}
-
-	var reads []usageAccount
+	var selected []openAICompatProvider
+	indices := make(map[string]bool)
 	for _, provider := range providers {
-		usageURL, ok := openCodeGoUsageURL(provider.BaseURL)
-		if !ok {
+		if _, ok := openCodeGoUsageURL(provider.BaseURL); !ok {
 			continue
 		}
+		provider.APIKeyEntries = append(provider.APIKeyEntries, provider.Keys...)
+		for _, entry := range provider.APIKeyEntries {
+			index := strings.TrimSpace(firstNonEmpty(entry.AuthIndex, entry.LegacyAuthIndex))
+			if index != "" {
+				indices[index] = true
+			}
+		}
+		selected = append(selected, provider)
+	}
+	return selected, indices
+}
+
+func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *routingSnapshot, providers []openAICompatProvider) []usageAccount {
+	var reads []usageAccount
+	seen := make(map[string]bool)
+	for _, provider := range providers {
 		baseName := firstNonEmpty(strings.TrimSpace(provider.Name), strings.TrimSpace(provider.Prefix), openCodeGoProvider)
 		if provider.Disabled {
 			reads = append(reads, usageAccount{
@@ -208,19 +292,18 @@ func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *r
 			if ctx.Err() != nil {
 				return nil
 			}
-			authIndex := strings.TrimSpace(entry.AuthIndex)
-			if authIndex == "" {
+			authIndex := strings.TrimSpace(firstNonEmpty(entry.AuthIndex, entry.LegacyAuthIndex))
+			if authIndex == "" || seen[authIndex] {
 				continue
 			}
+			seen[authIndex] = true
 			label := baseName
 			if totalKeys > 1 {
 				label = fmt.Sprintf("%s#%d", baseName, i+1)
 			}
 
-			routing.inputs[authIndex] = routingInput{
-				id:       authIndex,
-				priority: 0,
-				weight:   1,
+			if _, found := routing.inputs[authIndex]; !found {
+				routing.inputs[authIndex] = routingInput{id: authIndex, weight: 1}
 			}
 
 			account := usageAccount{
@@ -235,7 +318,7 @@ func collectOpenCodeGoAccounts(ctx context.Context, cfg pluginConfig, routing *r
 
 			// A slot label and index cannot distinguish a replaced API key.
 			// Publish only live readings for these compatibility entries.
-			groups, err := fetchOpenCodeGoQuota(ctx, cfg, authIndex, usageURL)
+			groups, err := fetchOpenCodeGoQuota(ctx, cfg, authIndex)
 			if err != nil {
 				account.Error = err.Error()
 			} else {

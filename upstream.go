@@ -15,6 +15,15 @@ import (
 
 var httpClient = &http.Client{Timeout: 30 * time.Second}
 
+const (
+	managementV0 = "/v0/management"
+	managementV8 = "/v8/management"
+)
+
+func (c pluginConfig) proxyRoot() string {
+	return strings.TrimSuffix(strings.TrimSuffix(c.advanced.ManagementURL, managementV8), managementV0)
+}
+
 // getJSON performs an authenticated read-only upstream GET.
 // Errors never include the response body so upstream payloads cannot leak
 // into client-visible messages or logs.
@@ -32,53 +41,60 @@ func getJSON(ctx context.Context, url, bearer string, out any) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("upstream returned status %d", resp.StatusCode)
-	}
-	if out == nil {
-		return nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("decode upstream response: %w", err)
-	}
-	return nil
+	defer closeUpstreamResponse(resp)
+	return decodeUpstreamJSON(resp, out)
 }
 
-// postJSON performs an authenticated upstream POST used only for the fixed
-// management api-call passthrough.
-func postJSON(ctx context.Context, url, bearer string, payload any, out any) error {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
-	}
+func closeUpstreamResponse(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+}
 
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
+// managementRequest selects the route family from management_url. The default
+// v8 URL can fall back when an older host has no v8 route. The management
+// middleware stamps X-CPA-VERSION even on a v8 handler's own 404 response.
+func (c pluginConfig) managementRequest(ctx context.Context, method, v0Path, v8Path string, payload any) (*http.Response, bool, error) {
+	key := c.managementKey()
+	if key == "" {
+		return nil, false, fmt.Errorf("management key is not configured")
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-	}()
+	var raw []byte
+	if payload != nil {
+		var err error
+		raw, err = json.Marshal(payload)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	send := func(target string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return httpClient.Do(req)
+	}
+	base := c.advanced.ManagementURL
+	if strings.HasSuffix(base, managementV8) {
+		resp, err := send(base + v8Path)
+		if err != nil || v0Path == "" || resp.StatusCode != http.StatusNotFound || resp.Header.Get("X-CPA-VERSION") != "" {
+			return resp, false, err
+		}
+		closeUpstreamResponse(resp)
+		base = strings.TrimSuffix(base, managementV8) + managementV0
+	}
+	if v0Path == "" {
+		return nil, true, fmt.Errorf("management v8 is required")
+	}
+	resp, err := send(base + v0Path)
+	return resp, true, err
+}
 
+func decodeUpstreamJSON(resp *http.Response, out any) error {
 	if resp.StatusCode != http.StatusOK {
 		return quotaHTTPError{status: resp.StatusCode, management: true}
 	}
@@ -95,23 +111,37 @@ func postJSON(ctx context.Context, url, bearer string, payload any, out any) err
 	return nil
 }
 
+// getManagementJSON uses the same destination for both route families when
+// legacyOut is nil.
+func (c pluginConfig) getManagementJSON(ctx context.Context, v0Path, v8Path string, out, legacyOut any) error {
+	resp, legacy, err := c.managementRequest(ctx, http.MethodGet, v0Path, v8Path, nil)
+	if err != nil {
+		return err
+	}
+	defer closeUpstreamResponse(resp)
+	if legacy && legacyOut != nil {
+		out = legacyOut
+	}
+	return decodeUpstreamJSON(resp, out)
+}
+
 // ---- CPA management ----
 
 // fetchAPIKeys reads the API keys CLIProxyAPI itself accepts. The plugin
 // authorizes callers against this list so operators never copy key material
 // or fingerprints into the plugin configuration.
 func (c pluginConfig) fetchAPIKeys(ctx context.Context) ([]string, error) {
-	key := c.managementKey()
-	if key == "" {
-		return nil, fmt.Errorf("management key is not configured")
-	}
+	var keys []string
 	var resp struct {
 		APIKeys []string `json:"api-keys"`
 	}
-	if err := getJSON(ctx, c.advanced.ManagementURL+"/api-keys", key, &resp); err != nil {
+	if err := c.getManagementJSON(ctx, "/api-keys", "/config/access/api-keys", &keys, &resp); err != nil {
 		return nil, err
 	}
-	return resp.APIKeys, nil
+	if keys == nil {
+		keys = resp.APIKeys
+	}
+	return keys, nil
 }
 
 // fetchModels reads the model list the proxy serves.
@@ -136,11 +166,10 @@ func (c pluginConfig) fetchModels(ctx context.Context) ([]upstreamModel, error) 
 	}
 
 	// The model list lives on the proxy root, not under the management prefix.
-	base := strings.TrimSuffix(c.advanced.ManagementURL, "/v0/management")
 	var resp struct {
 		Data []upstreamModel `json:"data"`
 	}
-	if err := getJSON(ctx, base+"/v1/models", clientKey, &resp); err != nil {
+	if err := getJSON(ctx, c.proxyRoot()+"/v1/models", clientKey, &resp); err != nil {
 		return nil, err
 	}
 	return resp.Data, nil
@@ -164,6 +193,8 @@ type authFile struct {
 	Disabled      bool   `json:"disabled"`
 	Unavailable   bool   `json:"unavailable"`
 	RuntimeOnly   bool   `json:"runtime_only"`
+	SupportsQuota bool   `json:"supports_quota"`
+	QuotaPluginID string `json:"quota_plugin_id"`
 	Success       int    `json:"success"`
 	Failed        int    `json:"failed"`
 	LastRefresh   string `json:"last_refresh"`
@@ -244,26 +275,19 @@ func (f *flexInt) intOr(fallback int64) int64 {
 // the only place the host exposes it to a plugin. Any failure, or a value the
 // host itself would not recognise, reads as the host default round-robin.
 func (c pluginConfig) fetchRoutingStrategy(ctx context.Context) string {
-	key := c.managementKey()
-	if key == "" {
-		return routingRoundRobin
-	}
+	var strategy string
 	var resp struct {
 		Strategy string `json:"strategy"`
 	}
-	if err := getJSON(ctx, c.advanced.ManagementURL+"/routing/strategy", key, &resp); err != nil {
+	if err := c.getManagementJSON(ctx, "/routing/strategy", "/config/routing/strategy", &strategy, &resp); err != nil {
 		return routingRoundRobin
 	}
-	return normalizeRoutingStrategy(resp.Strategy)
+	return normalizeRoutingStrategy(firstNonEmpty(strategy, resp.Strategy))
 }
 
 func (c pluginConfig) fetchAuthFiles(ctx context.Context) ([]authFile, error) {
-	key := c.managementKey()
-	if key == "" {
-		return nil, fmt.Errorf("management key is not configured")
-	}
 	var resp authFilesResponse
-	if err := getJSON(ctx, c.advanced.ManagementURL+"/auth-files", key, &resp); err != nil {
+	if err := c.getManagementJSON(ctx, "/auth-files", "/credentials", &resp, nil); err != nil {
 		return nil, err
 	}
 	return resp.Files, nil
@@ -279,24 +303,22 @@ type openAICompatProvider struct {
 	BaseURL       string                 `json:"base-url"`
 	Disabled      bool                   `json:"disabled"`
 	APIKeyEntries []openAICompatKeyEntry `json:"api-key-entries"`
+	Keys          []openAICompatKeyEntry `json:"keys"`
 }
 
 type openAICompatKeyEntry struct {
-	AuthIndex string `json:"auth-index"`
-	ProxyURL  string `json:"proxy-url"`
+	LegacyAuthIndex string `json:"auth-index"`
+	AuthIndex       string `json:"auth_index"`
 	// api-key is intentionally omitted so raw provider keys never enter plugin memory.
 }
 
 func (c pluginConfig) fetchOpenAICompatibility(ctx context.Context) ([]openAICompatProvider, error) {
-	key := c.managementKey()
-	if key == "" {
-		return nil, fmt.Errorf("management key is not configured")
-	}
+	var providers []openAICompatProvider
 	var resp openAICompatResponse
-	if err := getJSON(ctx, c.advanced.ManagementURL+"/openai-compatibility", key, &resp); err != nil {
+	if err := c.getManagementJSON(ctx, "/openai-compatibility", "/config/api-keys/openai-compatibility", &providers, &resp); err != nil {
 		return nil, err
 	}
-	return resp.Providers, nil
+	return append(providers, resp.Providers...), nil
 }
 
 // apiCallRequest is the fixed management passthrough shape. The plugin only
@@ -315,36 +337,23 @@ type apiCallResponse struct {
 }
 
 func (c pluginConfig) managementAPICall(ctx context.Context, req apiCallRequest) (apiCallResponse, error) {
-	key := c.managementKey()
-	if key == "" {
-		return apiCallResponse{}, fmt.Errorf("management key is not configured")
-	}
-	var resp apiCallResponse
-	if err := postJSON(ctx, c.advanced.ManagementURL+"/api-call", key, req, &resp); err != nil {
+	httpResp, _, err := c.managementRequest(ctx, http.MethodPost, "/api-call", "/requests/api-call", req)
+	if err != nil {
 		return apiCallResponse{}, err
 	}
-	return resp, nil
+	defer closeUpstreamResponse(httpResp)
+	var resp apiCallResponse
+	err = decodeUpstreamJSON(httpResp, &resp)
+	return resp, err
 }
 
 // cpaVersion reads the build version exposed on management responses.
 func (c pluginConfig) cpaVersion(ctx context.Context) (string, error) {
-	key := c.managementKey()
-	if key == "" {
-		return "", fmt.Errorf("management key is not configured")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.advanced.ManagementURL+"/latest-version", nil)
+	resp, _, err := c.managementRequest(ctx, http.MethodGet, "/latest-version", "/server/latest-version", nil)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-	}()
+	defer closeUpstreamResponse(resp)
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("upstream returned status %d", resp.StatusCode)
 	}

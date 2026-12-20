@@ -185,6 +185,16 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 	// provider-level estimate; they never hold up the quota document.
 	routing.models = authModelsWithin(authModelsWait)
 
+	compat, compatIndices := openCodeGoCompatProviders(ctx, cfg)
+	for _, file := range files {
+		if openCodeGoPluginCredential(file) && !strings.EqualFold(accountStatus(file), "disabled") {
+			// Credential identifiers differ between the native plugin and
+			// the compatibility config even when they use the same key.
+			compat = nil
+			break
+		}
+	}
+
 	var weeklyFiles []authFile
 	unsupported := map[string]bool{}
 	for _, file := range files {
@@ -192,6 +202,9 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 			return usageDocument{}, err
 		}
 		routing.inputs[file.AuthIndex] = routingInputFor(file)
+		if compatIndices[file.AuthIndex] && !openCodeGoPluginCredential(file) {
+			continue
+		}
 		provider := normalizeProvider(file.Provider)
 		if provider == "" {
 			provider = normalizeProvider(file.Type)
@@ -246,7 +259,7 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 		doc.Accounts = append(doc.Accounts, account)
 	}
 
-	doc.Accounts = append(doc.Accounts, collectOpenCodeGoAccounts(ctx, cfg, &routing)...)
+	doc.Accounts = append(doc.Accounts, collectOpenCodeGoAccounts(ctx, cfg, &routing, compat)...)
 
 	// Do not publish even the early observations of a truncated refresh.
 	if err := ctx.Err(); err != nil {
@@ -282,6 +295,11 @@ func fetchQuota(ctx context.Context, cfg pluginConfig, provider string, file aut
 		return fetchXAIQuota(ctx, cfg, file.AuthIndex)
 	case "meta":
 		return fetchMetaQuota(ctx, cfg, file)
+	case openCodeGoProvider:
+		if openCodeGoPluginCredential(file) && !strings.EqualFold(accountStatus(file), "disabled") {
+			return fetchOpenCodeGoPluginQuota(ctx, cfg, file)
+		}
+		return nil, nil
 	default:
 		return nil, nil
 	}

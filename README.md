@@ -392,11 +392,11 @@ endpoint accepts only the `dca:` device token. So, for each `meta` account, the
 plugin:
 
 1. downloads the account's auth file with
-   `GET /v0/management/auth-files/download?name=<file>` (management key),
+   `GET /v8/management/credentials/download?name=<file>` (management key),
 2. reads only `dca_token`, which must start with `dca:` (nothing else is used
    as a fallback),
 3. sends it as `Authorization: Bearer <dca_token>` through
-   `POST /v0/management/api-call` with the account's `auth_index`.
+   `POST /v8/management/requests/api-call` with the account's `auth_index`.
 
 The device token lives in memory for that one request only. It is never
 logged, cached, stored, put in an error, or returned. The reply also carries
@@ -429,13 +429,22 @@ often as the other providers (`usage_ttl_seconds`, default `120`).
 
 ### OpenCode Go quota
 
-Enabled `openai-compatibility` entries targeting `https://opencode.ai/inference/go/...`
-or `https://opencode.ai/zen/go/...` are discovered from
-`GET /v0/management/openai-compatibility` (without reading raw `api-key`
-fields). Each key entry with an `auth-index` is polled through
-`POST /v0/management/api-call` against `https://opencode.ai/inference/go/v1/usage`
-with `Authorization: Bearer $TOKEN$`, so CLIProxyAPI resolves the key and
-applies any per-key `proxy-url`.
+The bridge discovers quota-capable `opencode-go` credentials from
+`GET /v8/management/credentials`. It reads each enabled credential's usage from
+`GET /v8/management/plugins/<quota_plugin_id>/quota?auth_index=<auth_index>`.
+The OpenCode Go plugin resolves the key and returns the remaining quota for
+each window. Enabled plugin credentials take precedence over compatibility
+entries for the same provider. If `opencode-go-cliproxyapi` returns HTTP 502
+for an `opencode-go` credential, the bridge uses the same auth index and reads
+the fixed OpenCode Go usage endpoint through the management API.
+
+When no enabled plugin credential is available, the bridge uses
+`openai-compatibility` entries targeting `https://opencode.ai/inference/go/...`
+or `https://opencode.ai/zen/go/...`. It reads the auth indices from
+`GET /v8/management/config/api-keys/openai-compatibility` and polls
+`https://opencode.ai/inference/go/v1/usage` through
+`POST /v8/management/requests/api-call`. CLIProxyAPI resolves `Bearer $TOKEN$`
+and applies any per-key `proxy-url`.
 
 - Reports `rolling-window`, `seven-day`, and `monthly` groups with
   `remainingFraction = 1 - percent/100` and RFC 3339 `resetTime`.
@@ -599,7 +608,7 @@ Leave `advanced` empty unless a URL, secret source, or cache TTL must differ:
 
 | Key | Default |
 | --- | --- |
-| `management_url` | `http://127.0.0.1:8317/v0/management` |
+| `management_url` | `http://127.0.0.1:8317/v8/management` |
 | `management_key_env` | `MANAGEMENT_PASSWORD` |
 | `management_key_file` | unset (takes precedence over the env var) |
 | `cpam_url` | `http://cpa-manager-plus:18317` |
@@ -614,6 +623,10 @@ Leave `advanced` empty unless a URL, secret source, or cache TTL must differ:
 | `aliases` | built-in family aliases; adds, overrides, or (with `""`) disables one |
 | `provider_preference` | `["claude", "codex"]` (tie-break between providers for aliases) |
 | `protected_models` | none beyond the decision plugin's models (names that can never be aliases) |
+
+Use the `/v8/management` suffix for CLIProxyAPI's current management API.
+The bridge retries a missing v8 route through the legacy API on older hosts.
+An explicit `/v0/management` management URL selects legacy routes.
 
 `pace_lookback_minutes`, `pace_min_minutes`, `provider_preference` and
 `protected_models` are also accepted as `paceLookbackMinutes`, `paceMinMinutes`,

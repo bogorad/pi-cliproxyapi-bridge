@@ -96,21 +96,10 @@ func fetchMetaQuota(ctx context.Context, cfg pluginConfig, file authFile) ([]quo
 // metaDCAToken downloads one auth file and returns only its dca_token. The
 // rest of the file is decoded into nothing and discarded.
 func (c pluginConfig) metaDCAToken(ctx context.Context, name string) (string, error) {
-	key := c.managementKey()
-	if key == "" {
-		return "", fmt.Errorf("management key is not configured")
-	}
-	target := c.advanced.ManagementURL + "/auth-files/download?name=" + url.QueryEscape(name)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return "", errMetaDownload
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
-
 	// Transport errors are not wrapped: they quote the URL, and the URL quotes
 	// the file name.
-	resp, err := httpClient.Do(req)
+	query := "?name=" + url.QueryEscape(name)
+	resp, _, err := c.managementRequest(ctx, http.MethodGet, "/auth-files/download"+query, "/credentials/download"+query, nil)
 	if err != nil {
 		return "", errMetaDownload
 	}

@@ -164,7 +164,7 @@ func sameJSON(a, b json.RawMessage) bool {
 
 func defaultAdvanced() advancedConfig {
 	return advancedConfig{
-		ManagementURL:    "http://127.0.0.1:8317/v0/management",
+		ManagementURL:    "http://127.0.0.1:8317" + managementV8,
 		ManagementKeyEnv: "MANAGEMENT_PASSWORD",
 		CPAMURL:          "http://cpa-manager-plus:18317",
 		// The plugin is the only caller that reaches the providers, so this TTL
@@ -382,5 +382,5 @@ func (c pluginConfig) publicBaseURL() string {
 	if url := strings.TrimSpace(c.advanced.PublicBaseURL); url != "" {
 		return strings.TrimRight(url, "/")
 	}
-	return strings.TrimSuffix(c.advanced.ManagementURL, "/v0/management") + "/v1"
+	return c.proxyRoot() + "/v1"
 }
