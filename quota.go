@@ -170,6 +170,7 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 	if err != nil {
 		return usageDocument{}, err
 	}
+	defer cfg.pruneClaudePlans(files)
 
 	doc := usageDocument{
 		SchemaVersion: 1,
@@ -217,7 +218,7 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 			doc.codexPlans[len(doc.Accounts)] = file.IDToken.PlanType
 		}
 		if provider == "claude" && !file.RuntimeOnly {
-			if plan := cfg.claudePlan(ctx, file.Name, file.UpdatedAt); plan != "" {
+			if plan := cfg.claudePlan(ctx, file.Name, file.LastRefresh); plan != "" {
 				if doc.claudePlans == nil {
 					doc.claudePlans = make(map[int]string)
 				}

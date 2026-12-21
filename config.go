@@ -292,7 +292,6 @@ func parseConfig(raw []byte) (pluginConfig, error) {
 	adv.CPAMURL = strings.TrimRight(strings.TrimSpace(adv.CPAMURL), "/")
 
 	cfg.advanced = adv
-	cfg.claudePlans = newClaudePlanCache()
 	return cfg, nil
 }
 

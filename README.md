@@ -179,10 +179,13 @@ and [subscription labels](https://github.com/openai/codex/blob/ad29dc197acc3e38c
 | Pro 200 | `pro` |
 | Pro 500 | `promax` |
 
-Claude accounts can include `planType`. The bridge downloads the account's
+Claude `planType` is contract v2 only. The bridge downloads the account's
 management auth file and reads its `organization_type` and `rate_limit_tier`
-fields. The values `claude_pro`, `default_claude_max_5x` and
-`default_claude_max_20x` map to `pro`, `max5x` and `max20x`.
+fields. CLIProxyAPI writes these fields into Claude auth files from the
+Anthropic OAuth token response or profile starting with v8.1.12. Older auth
+files without these fields produce no `planType`. The values `claude_pro`,
+`default_claude_max_5x` and `default_claude_max_20x` map to `pro`, `max5x` and
+`max20x`.
 
 Other Codex plans, unknown Claude tiers, missing or malformed metadata and
 other providers omit the field. Other token metadata stays private. The plan
@@ -385,6 +388,14 @@ of the current weekly period.
 
 Grok rejects clients it considers too old; raise `xai_client_version` in the
 advanced JSON if the billing read starts returning `426`.
+
+### Claude plan metadata
+
+The full Claude credential file is downloaded through the management API for
+the plan lookup. Only `organization_type` and `rate_limit_tier` are read. No
+other credential data is kept, logged or cached. The cache key is
+`last_refresh`, with a maximum age of 6 hours and a 10-minute negative cache
+for failed lookups. Each download has a 3-second timeout.
 
 ### Meta (Muse) quota
 

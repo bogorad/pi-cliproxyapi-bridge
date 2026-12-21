@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -17,56 +18,107 @@ var (
 	errClaudePlanInvalidFile = errors.New("claude auth file is invalid")
 )
 
+const (
+	claudePlanCacheMaxAge      = 6 * time.Hour
+	claudePlanNegativeCacheAge = 10 * time.Minute
+	claudePlanDownloadTimeout  = 3 * time.Second
+)
+
 // claudePlanCache keeps only the mapped plan and the auth-file freshness
 // marker needed to decide whether that plan is still current.
 type claudePlanCache struct {
 	mu      sync.Mutex
 	entries map[string]claudePlanCacheEntry
+	now     func() time.Time
 }
 
 type claudePlanCacheEntry struct {
-	updatedAt string
-	plan      string
+	lastRefresh string
+	fetchedAt   time.Time
+	plan        string
+	negative    bool
 }
 
 func newClaudePlanCache() *claudePlanCache {
 	return &claudePlanCache{entries: map[string]claudePlanCacheEntry{}}
 }
 
-// fallbackClaudePlans covers direct callers that construct pluginConfig
-// literals instead of going through defaultConfig or parseConfig.
-var fallbackClaudePlans = newClaudePlanCache()
+func (c *claudePlanCache) clock() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
 
-func (c pluginConfig) claudePlan(ctx context.Context, name, updatedAt string) string {
+func (c pluginConfig) claudePlan(ctx context.Context, name, lastRefresh string) string {
 	if strings.TrimSpace(name) == "" {
 		return ""
 	}
 	cache := c.claudePlans
 	if cache == nil {
-		cache = fallbackClaudePlans
+		plan, _ := c.downloadClaudePlan(ctx, name)
+		return plan
 	}
+	now := cache.clock()
 	cache.mu.Lock()
 	entry, ok := cache.entries[name]
 	cache.mu.Unlock()
-	if ok && entry.updatedAt == updatedAt {
-		return entry.plan
+	if ok && entry.lastRefresh == lastRefresh {
+		maxAge := claudePlanCacheMaxAge
+		if entry.negative {
+			maxAge = claudePlanNegativeCacheAge
+		}
+		if now.Sub(entry.fetchedAt) < maxAge {
+			return entry.plan
+		}
 	}
 
 	plan, err := c.downloadClaudePlan(ctx, name)
+	fetchedAt := cache.clock()
 	if err != nil {
-		// Failed downloads are deliberately not cached, so the next build retries.
-		return ""
+		plan = ""
+	}
+	entry = claudePlanCacheEntry{
+		lastRefresh: lastRefresh,
+		fetchedAt:   fetchedAt,
+		plan:        plan,
+		negative:    err != nil,
 	}
 	cache.mu.Lock()
-	cache.entries[name] = claudePlanCacheEntry{updatedAt: updatedAt, plan: plan}
+	if cache.entries == nil {
+		cache.entries = make(map[string]claudePlanCacheEntry)
+	}
+	cache.entries[name] = entry
 	cache.mu.Unlock()
 	return plan
+}
+
+func (c pluginConfig) pruneClaudePlans(files []authFile) {
+	cache := c.claudePlans
+	if cache == nil {
+		return
+	}
+	current := make(map[string]struct{}, len(files))
+	for _, file := range files {
+		if file.Name != "" {
+			current[file.Name] = struct{}{}
+		}
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	for name := range cache.entries {
+		if _, ok := current[name]; !ok {
+			delete(cache.entries, name)
+		}
+	}
 }
 
 // downloadClaudePlan reads only the two non-secret plan fields from one
 // CLIProxyAPI auth file. The auth file name and response body never enter an
 // error returned to the caller.
 func (c pluginConfig) downloadClaudePlan(ctx context.Context, name string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, claudePlanDownloadTimeout)
+	defer cancel()
 	query := "?name=" + url.QueryEscape(name)
 	resp, _, err := c.managementRequest(ctx, http.MethodGet, "/auth-files/download"+query, "/credentials/download"+query, nil)
 	if err != nil {
