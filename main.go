@@ -74,7 +74,7 @@ import (
 
 const (
 	pluginName    = "pi-bridge"
-	pluginVersion = "0.14.4"
+	pluginVersion = "0.14.5"
 
 	// pluginSchemaVersion is pinned rather than taken from the SDK, so an SDK
 	// bump never silently changes how the host talks to the plugin. 6 is the
@@ -155,6 +155,8 @@ type pluginState struct {
 }
 
 func newPluginState(cfg pluginConfig, err error) *pluginState {
+	// A new configuration generation gets a fresh auth-file plan cache.
+	cfg.claudePlans = newClaudePlanCache()
 	return &pluginState{
 		cfg:      cfg,
 		err:      err,
@@ -630,6 +632,9 @@ func shapeForContract(encoded []byte, contract int, client authenticatedClient, 
 		}
 		if a.Provider == "codex" {
 			a.PlanType = string(extras.codexPlans[i])
+		}
+		if a.Provider == "claude" {
+			a.PlanType = extras.claudePlans[i]
 		}
 	}
 	attachRouting(&doc, extras.routing, now, extras.model)

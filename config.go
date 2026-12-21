@@ -34,6 +34,10 @@ type pluginConfig struct {
 
 	// familyAliases is the compiled set of built-in plus configured aliases.
 	familyAliases map[string]compiledAlias `yaml:"-"`
+
+	// claudePlans caches the mapped plan for each Claude auth file in this
+	// configuration generation.
+	claudePlans *claudePlanCache `yaml:"-"`
 }
 
 // advancedConfig collects settings that have working defaults and normally
@@ -189,6 +193,7 @@ func defaultConfig() pluginConfig {
 		AllowAllAPIKeys: &allowAll,
 		advanced:        defaultAdvanced(),
 		familyAliases:   aliases,
+		claudePlans:     newClaudePlanCache(),
 	}
 }
 
@@ -287,6 +292,7 @@ func parseConfig(raw []byte) (pluginConfig, error) {
 	adv.CPAMURL = strings.TrimRight(strings.TrimSpace(adv.CPAMURL), "/")
 
 	cfg.advanced = adv
+	cfg.claudePlans = newClaudePlanCache()
 	return cfg, nil
 }
 

@@ -179,9 +179,14 @@ and [subscription labels](https://github.com/openai/codex/blob/ad29dc197acc3e38c
 | Pro 200 | `pro` |
 | Pro 500 | `promax` |
 
-The bridge omits the field for other plans, missing or malformed metadata
-and non-Codex accounts. Other token metadata stays private. The plan does
-not affect routing, account weights or quota calculations.
+Claude accounts can include `planType`. The bridge downloads the account's
+management auth file and reads its `organization_type` and `rate_limit_tier`
+fields. The values `claude_pro`, `default_claude_max_5x` and
+`default_claude_max_20x` map to `pro`, `max5x` and `max20x`.
+
+Other Codex plans, unknown Claude tiers, missing or malformed metadata and
+other providers omit the field. Other token metadata stays private. The plan
+does not affect routing, account weights or quota calculations.
 
 `usage` on v2 adds a `pace` object to every quota group with enough history:
 

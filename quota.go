@@ -43,7 +43,8 @@ type usageDocument struct {
 type usageMetadata struct {
 	// Key by row in this exact document. Auth indices can be absent or
 	// repeated, and one account must never inherit another account's plan.
-	codexPlans map[int]authPlan
+	codexPlans  map[int]authPlan
+	claudePlans map[int]string
 
 	routing  routingSnapshot
 	weekly   map[string]quotaGroup
@@ -86,7 +87,7 @@ type usageAccount struct {
 	// Tokens is cumulative total tokens per model since plugin load, attached
 	// at serve time for contract v2 only, like Priority, Weight and Routing.
 	Tokens map[string]int64 `json:"tokens,omitempty"`
-	// PlanType is optional Codex subscription metadata for contract v2.
+	// PlanType is optional provider subscription metadata for contract v2.
 	PlanType string `json:"planType,omitempty"`
 }
 
@@ -214,6 +215,14 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 				doc.codexPlans = make(map[int]authPlan)
 			}
 			doc.codexPlans[len(doc.Accounts)] = file.IDToken.PlanType
+		}
+		if provider == "claude" && !file.RuntimeOnly {
+			if plan := cfg.claudePlan(ctx, file.Name, file.UpdatedAt); plan != "" {
+				if doc.claudePlans == nil {
+					doc.claudePlans = make(map[int]string)
+				}
+				doc.claudePlans[len(doc.Accounts)] = plan
+			}
 		}
 
 		account := usageAccount{
