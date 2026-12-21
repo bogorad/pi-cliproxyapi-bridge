@@ -74,9 +74,16 @@ func (c pluginConfig) claudePlan(ctx context.Context, name, lastRefresh string) 
 	}
 
 	plan, err := c.downloadClaudePlan(ctx, name)
+	if err != nil && ctx.Err() != nil {
+		return ""
+	}
 	fetchedAt := cache.clock()
 	if err != nil {
-		plan = ""
+		if !ok || entry.lastRefresh != lastRefresh || entry.plan == "" {
+			plan = ""
+		} else {
+			plan = entry.plan
+		}
 	}
 	entry = claudePlanCacheEntry{
 		lastRefresh: lastRefresh,

@@ -19,6 +19,8 @@ type claudePlanTestServer struct {
 	bodies    map[string]string
 	statuses  map[string]int
 	blocks    map[string]<-chan struct{}
+	started   chan struct{}
+	startOnce sync.Once
 	downloads []string
 }
 
@@ -37,6 +39,9 @@ func (s *claudePlanTestServer) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		body, ok := s.bodies[name]
 		block := s.blocks[name]
 		s.mu.Unlock()
+		if s.started != nil {
+			s.startOnce.Do(func() { close(s.started) })
+		}
 		if block != nil {
 			select {
 			case <-block:
@@ -263,6 +268,52 @@ func TestClaudePlanNegativeCacheExpires(t *testing.T) {
 	}
 }
 
+func TestClaudePlanFailedRefreshKeepsKnownPlan(t *testing.T) {
+	resetPaceStore(t)
+	s := &claudePlanTestServer{
+		files:    []authFile{{AuthIndex: "claude", Name: "stale.json", Provider: "claude", LastRefresh: "one"}},
+		bodies:   map[string]string{"stale.json": `{"organization_type":"claude_pro","rate_limit_tier":"default_claude_ai"}`},
+		statuses: map[string]int{"stale.json": http.StatusOK},
+	}
+	cfg := newClaudePlanTestConfig(t, s)
+	clock := &fakeClock{now: time.Unix(2_500_000, 0)}
+	cfg.claudePlans.now = clock.Now
+	if doc, err := buildUsage(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	} else if doc.usageMetadata.claudePlans[0] != "pro" {
+		t.Fatalf("initial plan = %v", doc.usageMetadata.claudePlans)
+	}
+	clock.Advance(claudePlanCacheMaxAge + time.Second)
+	s.mu.Lock()
+	s.statuses["stale.json"] = http.StatusInternalServerError
+	s.mu.Unlock()
+	if doc, err := buildUsage(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	} else if doc.usageMetadata.claudePlans[0] != "pro" {
+		t.Fatalf("failed refresh hid the known plan: %v", doc.usageMetadata.claudePlans)
+	}
+	if doc, err := buildUsage(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	} else if doc.usageMetadata.claudePlans[0] != "pro" {
+		t.Fatalf("negative retry hid the known plan: %v", doc.usageMetadata.claudePlans)
+	}
+	if got := len(claudePlanDownloads(s)); got != 2 {
+		t.Fatalf("negative cache retried too soon, downloads = %d", got)
+	}
+	clock.Advance(claudePlanNegativeCacheAge + time.Second)
+	s.mu.Lock()
+	s.statuses["stale.json"] = http.StatusOK
+	s.bodies["stale.json"] = `{"organization_type":"claude_max","rate_limit_tier":"default_claude_max_5x"}`
+	s.mu.Unlock()
+	doc, err := buildUsage(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(claudePlanDownloads(s)); got != 3 || doc.usageMetadata.claudePlans[0] != "max5x" {
+		t.Fatalf("negative retry did not refresh: downloads=%d metadata=%v", got, doc.usageMetadata.claudePlans)
+	}
+}
+
 func TestClaudePlanDownloadTimeoutKeepsUsageUsable(t *testing.T) {
 	resetPaceStore(t)
 	s := &claudePlanTestServer{
@@ -276,11 +327,45 @@ func TestClaudePlanDownloadTimeoutKeepsUsageUsable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildUsage: %v", err)
 	}
-	if elapsed := time.Since(started); elapsed >= 10*time.Second {
+	if elapsed := time.Since(started); elapsed >= claudePlanDownloadTimeout+time.Second {
 		t.Fatalf("blocked plan download exceeded its budget: %v", elapsed)
 	}
 	if len(doc.usageMetadata.claudePlans) != 0 || len(doc.Accounts) != 1 {
 		t.Fatalf("timeout produced a plan or dropped the account: metadata=%v accounts=%+v", doc.usageMetadata.claudePlans, doc.Accounts)
+	}
+}
+
+func TestClaudePlanCancelledBuildSkipsCacheWrite(t *testing.T) {
+	resetPaceStore(t)
+	s := &claudePlanTestServer{
+		files:   []authFile{{AuthIndex: "claude", Name: "cancelled.json", Provider: "claude", LastRefresh: "one"}},
+		bodies:  map[string]string{"cancelled.json": `{"organization_type":"claude_pro","rate_limit_tier":"default_claude_ai"}`},
+		blocks:  map[string]<-chan struct{}{"cancelled.json": make(chan struct{})},
+		started: make(chan struct{}),
+	}
+	cfg := newClaudePlanTestConfig(t, s)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_, _ = buildUsage(ctx, cfg)
+		close(done)
+	}()
+	select {
+	case <-s.started:
+		cancel()
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("Claude plan download did not start")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled build did not finish")
+	}
+	cfg.claudePlans.mu.Lock()
+	defer cfg.claudePlans.mu.Unlock()
+	if len(cfg.claudePlans.entries) != 0 {
+		t.Fatalf("cancelled build wrote a cache entry: %v", cfg.claudePlans.entries)
 	}
 }
 

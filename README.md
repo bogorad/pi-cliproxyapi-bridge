@@ -393,9 +393,10 @@ advanced JSON if the billing read starts returning `426`.
 
 The full Claude credential file is downloaded through the management API for
 the plan lookup. Only `organization_type` and `rate_limit_tier` are read. No
-other credential data is kept, logged or cached. The cache key is
-`last_refresh`, with a maximum age of 6 hours and a 10-minute negative cache
-for failed lookups. Each download has a 3-second timeout.
+other credential data is kept, logged or cached. The plan is cached per auth
+file until its `last_refresh` changes or 6 hours pass. A failed lookup is
+retried after 10 minutes and keeps the last known plan for an unchanged
+`last_refresh`. Each download has a 3-second timeout.
 
 ### Meta (Muse) quota
 
