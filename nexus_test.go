@@ -48,7 +48,7 @@ type nexusTestKey struct {
 }
 
 type nexusTestGroup struct {
-	Name           string         `json:"name,omitempty"`
+	Name           any            `json:"name,omitempty"`
 	BaseURL        string         `json:"base-url,omitempty"`
 	Priority       *int           `json:"priority,omitempty"`
 	Weight         *int           `json:"weight,omitempty"`
@@ -1330,4 +1330,74 @@ func TestFireworksNexusDoesNotLeakIdentifiersOnErrors(t *testing.T) {
 		t.Fatal("expected an error")
 	}
 	assertNoNexusSecrets(t, err.Error())
+}
+
+func TestBuildUsageNativeKeyDecodesGroupsAndKeysIndividually(t *testing.T) {
+	t.Run("numeric group name becomes its text", func(t *testing.T) {
+		f := newNexusFixture(t)
+		f.codexBody = `[` +
+			`{"name":123,"base-url":"https://api.fireworks.ai","keys":[{"auth_index":"num-idx"}]},` +
+			`{"name":"fireworks-responses","base-url":"https://api.fireworks.ai","keys":[{"auth_index":"codex-idx"}]}` +
+			`]`
+		f.claudeBody = `[]`
+		f.responses["num-idx"] = nexusAccountResponses("acct-num", "num@example.test", "u-num", nexusPlanBody(10, 20))
+		doc := f.buildUsage(t)
+		if len(doc.Accounts) != 2 {
+			t.Fatalf("accounts = %+v, want two accounts", doc.Accounts)
+		}
+		if doc.Accounts[0].Label != "123" || doc.Accounts[0].AuthIndex != "num-idx" {
+			t.Fatalf("account[0] = %+v, want numeric name as text", doc.Accounts[0])
+		}
+		if doc.Accounts[1].Label != "fireworks-responses" || doc.Accounts[1].AuthIndex != "codex-idx" {
+			t.Fatalf("account[1] = %+v, want valid sibling", doc.Accounts[1])
+		}
+	})
+
+	t.Run("boolean group name means no name", func(t *testing.T) {
+		f := newNexusFixture(t)
+		f.codexBody = `[{"name":true,"base-url":"https://api.fireworks.ai","keys":[{"auth_index":"codex-idx"}]}]`
+		f.claudeBody = `[]`
+		doc := f.buildUsage(t)
+		if len(doc.Accounts) != 1 || doc.Accounts[0].Label != fireworksNexusProvider {
+			t.Fatalf("accounts = %+v, want provider-name label", doc.Accounts)
+		}
+	})
+
+	t.Run("group that is a string is skipped", func(t *testing.T) {
+		f := newNexusFixture(t)
+		f.codexBody = `[` +
+			`"not-a-group",` +
+			`{"name":"fireworks-responses","base-url":"https://api.fireworks.ai","keys":[{"auth_index":"codex-idx"}]}` +
+			`]`
+		f.claudeBody = `[]`
+		doc := f.buildUsage(t)
+		if len(doc.Accounts) != 1 || doc.Accounts[0].AuthIndex != "codex-idx" {
+			t.Fatalf("accounts = %+v, want only the valid sibling", doc.Accounts)
+		}
+	})
+
+	t.Run("keys value that is an object yields no keys", func(t *testing.T) {
+		f := newNexusFixture(t)
+		f.codexBody = `[` +
+			`{"name":"bad-keys","base-url":"https://api.fireworks.ai","keys":{"auth_index":"bad"}},` +
+			`{"name":"fireworks-responses","base-url":"https://api.fireworks.ai","keys":[{"auth_index":"codex-idx"}]}` +
+			`]`
+		f.claudeBody = `[]`
+		doc := f.buildUsage(t)
+		if len(doc.Accounts) != 1 || doc.Accounts[0].AuthIndex != "codex-idx" {
+			t.Fatalf("accounts = %+v, want only the valid sibling", doc.Accounts)
+		}
+	})
+
+	t.Run("one key that is a number is skipped", func(t *testing.T) {
+		f := newNexusFixture(t)
+		f.codexBody = `[{"name":"fireworks-responses","base-url":"https://api.fireworks.ai","keys":[` +
+			`123,{"auth_index":"codex-idx"}]}]`
+		f.claudeBody = `[]`
+		doc := f.buildUsage(t)
+		if len(doc.Accounts) != 1 || doc.Accounts[0].AuthIndex != "codex-idx" ||
+			doc.Accounts[0].Label != "fireworks-responses" {
+			t.Fatalf("accounts = %+v, want the valid key from the group", doc.Accounts)
+		}
+	})
 }

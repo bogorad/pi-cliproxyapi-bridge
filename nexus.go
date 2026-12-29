@@ -59,14 +59,96 @@ func fireworksNexusIsAPIBase(baseURL string) bool {
 	return true
 }
 
+type nexusGroupPayload struct {
+	Name           json.RawMessage `json:"name"`
+	BaseURL        string          `json:"base-url"`
+	Priority       *flexInt        `json:"priority"`
+	Weight         *flexInt        `json:"weight"`
+	ExcludedModels []string        `json:"excluded-models"`
+	Keys           json.RawMessage `json:"keys"`
+}
+
+// nexusGroupName reads the optional group name alone. A JSON number becomes its
+// text; any other non-string type means no name.
+func nexusGroupName(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return ""
+	}
+	switch typed := value.(type) {
+	case string:
+		return typed
+	case json.Number:
+		return typed.String()
+	default:
+		return ""
+	}
+}
+
+func decodeNexusKeys(raw json.RawMessage) []nexusKey {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return nil
+	}
+	var payloads []json.RawMessage
+	if err := json.Unmarshal(raw, &payloads); err != nil {
+		return nil
+	}
+	keys := make([]nexusKey, 0, len(payloads))
+	for _, payload := range payloads {
+		if strings.TrimSpace(string(payload)) == "null" {
+			continue
+		}
+		var key nexusKey
+		if err := json.Unmarshal(payload, &key); err != nil {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+// decodeNexusGroups decodes each group and each key on its own, so one bad
+// entry cannot drop the other groups or keys.
+func decodeNexusGroups(raw json.RawMessage) []nexusGroup {
+	var payloads []json.RawMessage
+	if err := json.Unmarshal(raw, &payloads); err != nil {
+		return nil
+	}
+	groups := make([]nexusGroup, 0, len(payloads))
+	for _, payload := range payloads {
+		if strings.TrimSpace(string(payload)) == "null" {
+			continue
+		}
+		var decoded nexusGroupPayload
+		if err := json.Unmarshal(payload, &decoded); err != nil {
+			continue
+		}
+		groups = append(groups, nexusGroup{
+			Name:           nexusGroupName(decoded.Name),
+			BaseURL:        decoded.BaseURL,
+			Priority:       decoded.Priority,
+			Weight:         decoded.Weight,
+			ExcludedModels: decoded.ExcludedModels,
+			Keys:           decodeNexusKeys(decoded.Keys),
+		})
+	}
+	return groups
+}
+
 func fetchNexusGroups(ctx context.Context, cfg pluginConfig) (codex, claude []nexusGroup) {
 	// A 404 means no groups. Other read errors also mean no groups; the plugin
 	// has no host log helper, so they are not logged.
-	if err := cfg.getManagementJSON(ctx, "", "/config/api-keys/codex", &codex, nil); err != nil {
-		codex = nil
+	var codexRaw, claudeRaw json.RawMessage
+	if err := cfg.getManagementJSON(ctx, "", "/config/api-keys/codex", &codexRaw, nil); err == nil {
+		codex = decodeNexusGroups(codexRaw)
 	}
-	if err := cfg.getManagementJSON(ctx, "", "/config/api-keys/claude", &claude, nil); err != nil {
-		claude = nil
+	if err := cfg.getManagementJSON(ctx, "", "/config/api-keys/claude", &claudeRaw, nil); err == nil {
+		claude = decodeNexusGroups(claudeRaw)
 	}
 	return codex, claude
 }
