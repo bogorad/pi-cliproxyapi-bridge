@@ -56,7 +56,7 @@ func TestLastGoodOnlyRecordsConfirmedQuota(t *testing.T) {
 				if tc.initial == projectBody {
 					file.ProjectID = "p"
 				}
-				reply := apiCallResponse{200, tc.initial}
+				reply := apiCallResponse{StatusCode: 200, Body: tc.initial}
 				st := weeklyHost(t, []authFile{file}, func(_ context.Context, req apiCallRequest) apiCallResponse {
 					if req.URL == summaryURL || (req.URL == modelsURL && file.ProjectID != "") {
 						return apiCallResponse{StatusCode: 429}
@@ -67,7 +67,7 @@ func TestLastGoodOnlyRecordsConfirmedQuota(t *testing.T) {
 				observed := time.Now()
 				usageRoute(t, "2", http.StatusOK)
 				time.Sleep(2 * time.Second)
-				reply = apiCallResponse{tc.status, tc.next}
+				reply = apiCallResponse{StatusCode: tc.status, Body: tc.next}
 				if a := usageAccounts(t, usageRoute(t, "2", 200), 1)[0]; a.LastGood != nil {
 					t.Fatal("unexpected fallback on a successful provider response")
 				}

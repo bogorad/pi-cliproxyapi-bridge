@@ -363,6 +363,7 @@ not have carries a null percent and is omitted rather than reported as full.
 | `xai` | `seven-day` ("7d Weekly") |
 | `meta` | `usage-window`, `seven-day` ("7d Weekly") |
 | `opencode-go` | `rolling-window`, `seven-day` ("7d Weekly"), `monthly` ("Monthly") |
+| `fireworks-nexus` | `rolling-window` ("5h Window"), `monthly` ("Monthly") |
 
 Other providers are listed with `supported: false` and in
 `unsupportedProviders`.
@@ -469,6 +470,39 @@ and applies any per-key `proxy-url`.
 - `monthly` requires a whole number in the range 0..100. A missing or
   invalid value fails the account read. Compatibility entries have only
   a slot label and index, so they cannot safely reuse a previous reading.
+
+### Fireworks Nexus quota
+
+The bridge discovers Fireworks Nexus subscriptions from the native key groups
+`GET /v8/management/config/api-keys/codex` and
+`GET /v8/management/config/api-keys/claude`. A connection is Nexus when its
+effective base URL (a key may override the group `base-url`) is
+`https://api.fireworks.ai` (https, that host, no user info, no port other than
+443). The codex list is checked before the claude list, and the first enabled
+connection with an auth index is used.
+
+Both native groups are configured with the same Fireworks Nexus API token, so
+the bridge reads only that first connection and reports the subscription once.
+If Nexus connections exist but all are disabled, the account is reported as
+disabled without a request; if there is no Nexus connection, no account is
+added.
+
+The quota read uses three GET requests through the management `/api-call`
+passthrough with `$TOKEN$`:
+
+1. `GET /verifyApiKey` returns `x-fireworks-account-id` and
+   `x-fireworks-developer-email` in the response headers.
+2. `GET /v1/accounts/{account}/users?filter=email="{email}"&pageSize=2`
+   must return exactly one user name.
+3. `GET /v1/{user name}/nexusPlanUsage` returns `rollingWindow` and `monthly`.
+
+Each window is decoded independently, so a missing or malformed window never
+removes the other. `remainingFraction = 1 - usedPercent / 100` (more than 100
+reports 0) and `resetTime` is the window's `endTime` in UTC RFC 3339. Unknown
+windows, missing or invalid `usedPercent` and non-RFC 3339 `endTime` values are
+omitted; a read with no usable window is reported as no quota reading. The
+token, account id, email and user name never enter an error, a log, the cache
+or the document.
 
 ### Antigravity weekly quota
 

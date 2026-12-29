@@ -21,7 +21,7 @@ func paceHost(t *testing.T, summary func() string) *pluginState {
 	t.Helper()
 	return weeklyHost(t, []authFile{{Provider: "antigravity", AuthIndex: "ag"}}, func(_ context.Context, r apiCallRequest) apiCallResponse {
 		if r.URL == summaryURL {
-			return apiCallResponse{200, summary()}
+			return apiCallResponse{StatusCode: 200, Body: summary()}
 		}
 		return baseResponse("direct", r)
 	})

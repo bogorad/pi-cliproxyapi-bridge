@@ -332,8 +332,9 @@ type apiCallRequest struct {
 }
 
 type apiCallResponse struct {
-	StatusCode int    `json:"status_code"`
-	Body       string `json:"body"`
+	StatusCode int         `json:"status_code"`
+	Body       string      `json:"body"`
+	Header     http.Header `json:"header"`
 }
 
 func (c pluginConfig) managementAPICall(ctx context.Context, req apiCallRequest) (apiCallResponse, error) {

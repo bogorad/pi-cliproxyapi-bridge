@@ -239,6 +239,9 @@ func TestBuildUsageOpenCodeGoV8PrefersNativeCredentials(t *testing.T) {
 		case "GET /v8/management/config/api-keys/openai-compatibility":
 			_, _ = fmt.Fprint(w, `[{"name":"opencode-go","base-url":"https://opencode.ai/zen/go/v1","keys":[
 				{"auth_index":"compat","api-key":"provider-secret"},{"auth_index":"compat"}]}]`)
+		case "GET /v8/management/config/api-keys/codex",
+			"GET /v8/management/config/api-keys/claude":
+			_, _ = fmt.Fprint(w, `[]`)
 		case "GET /v8/management/plugins/opencode-go-cliproxyapi/quota",
 			"GET /v8/management/plugins/another-quota-plugin/quota":
 			nativeReads.Add(1)

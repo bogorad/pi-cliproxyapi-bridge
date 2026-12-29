@@ -126,10 +126,10 @@ func TestOpenCodeGoCompletesBeforeWeeklyAndSharesBaseDeadline(t *testing.T) {
 				if blocked {
 					time.Sleep(20 * time.Second)
 				}
-				return apiCallResponse{200, directBody}
+				return apiCallResponse{StatusCode: 200, Body: directBody}
 			case summaryURL:
 				calls = append(calls, "weekly")
-				return apiCallResponse{200, weeklyBody}
+				return apiCallResponse{StatusCode: 200, Body: weeklyBody}
 			case "https://opencode.ai/inference/go/v1/usage":
 				calls = append(calls, req.AuthIndex)
 				if blocked {
@@ -139,7 +139,7 @@ func TestOpenCodeGoCompletesBeforeWeeklyAndSharesBaseDeadline(t *testing.T) {
 						<-ctx.Done()
 					}
 				}
-				return apiCallResponse{200, `{"usage":{"monthly":{"status":"ok","percent":30}}}`}
+				return apiCallResponse{StatusCode: 200, Body: `{"usage":{"monthly":{"status":"ok","percent":30}}}`}
 			default:
 				t.Fatalf("unexpected URL: %s", req.URL)
 				return apiCallResponse{}

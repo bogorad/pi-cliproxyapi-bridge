@@ -100,14 +100,14 @@ func baseResponse(name string, req apiCallRequest) apiCallResponse {
 	switch req.URL {
 	case modelsURL:
 		if name == "direct" {
-			return apiCallResponse{200, directBody}
+			return apiCallResponse{StatusCode: 200, Body: directBody}
 		}
 	case projectURL:
 		if name == "fallback" {
-			return apiCallResponse{200, projectBody}
+			return apiCallResponse{StatusCode: 200, Body: projectBody}
 		}
 	}
-	return apiCallResponse{403, ""}
+	return apiCallResponse{StatusCode: 403, Body: ""}
 }
 
 // Raw HTTP bodies captured on origin/main aa51d92c838009aef9f2fe6fd021f0ace6748f59.
@@ -123,7 +123,7 @@ func TestAntigravityUsageV1Bytes(t *testing.T) {
 				weeklyHost(t, []authFile{file}, func(_ context.Context, req apiCallRequest) apiCallResponse {
 					if req.URL == summaryURL {
 						summaries++
-						return apiCallResponse{200, weeklyBody}
+						return apiCallResponse{StatusCode: 200, Body: weeklyBody}
 					}
 					return baseResponse(name, req)
 				})
@@ -191,21 +191,21 @@ func TestWeeklyBudgetAfterAllBaseReads(t *testing.T) {
 				calls = append(calls, "weekly:"+r.AuthIndex)
 				if r.AuthIndex == "a" {
 					time.Sleep(time.Second)
-					return apiCallResponse{200, weeklyBody}
+					return apiCallResponse{StatusCode: 200, Body: weeklyBody}
 				}
 				<-ctx.Done()
-				return apiCallResponse{200, weeklyBody} // Even a transport returning success after cancellation cannot publish it.
+				return apiCallResponse{StatusCode: 200, Body: weeklyBody} // Even a transport returning success after cancellation cannot publish it.
 			}
 			calls = append(calls, "base:"+r.AuthIndex)
 			if r.AuthIndex == "claude" {
-				return apiCallResponse{200, anthropicLimitsSample}
+				return apiCallResponse{StatusCode: 200, Body: anthropicLimitsSample}
 			}
 			if r.AuthIndex == "c" {
 				time.Sleep(19 * time.Second)
 			} else {
 				time.Sleep(20 * time.Second)
 			}
-			return apiCallResponse{200, directBody}
+			return apiCallResponse{StatusCode: 200, Body: directBody}
 		})
 		start := time.Now()
 		first := make(chan []byte, 1)
@@ -253,19 +253,19 @@ func TestTruncatedBaseDoesNotPublish(t *testing.T) {
 		st := weeklyHost(t, files, func(ctx context.Context, r apiCallRequest) apiCallResponse {
 			if r.URL == summaryURL {
 				summaries++
-				return apiCallResponse{200, weeklyBody}
+				return apiCallResponse{StatusCode: 200, Body: weeklyBody}
 			}
 			if r.AuthIndex == "c" {
 				if blocked {
 					<-ctx.Done()
-					return apiCallResponse{503, ""}
+					return apiCallResponse{StatusCode: 503, Body: ""}
 				}
-				return apiCallResponse{200, anthropicLimitsSample}
+				return apiCallResponse{StatusCode: 200, Body: anthropicLimitsSample}
 			}
 			if blocked {
 				time.Sleep(20 * time.Second)
 			}
-			return apiCallResponse{200, directBody}
+			return apiCallResponse{StatusCode: 200, Body: directBody}
 		})
 		start := time.Now()
 		usageRoute(t, "2", 502)
@@ -292,9 +292,9 @@ func TestWeeklyMixedContractFlightAndReplacement(t *testing.T) {
 				summaries++
 				<-gate
 				if summaries == 1 {
-					return apiCallResponse{200, weeklyBody}
+					return apiCallResponse{StatusCode: 200, Body: weeklyBody}
 				}
-				return apiCallResponse{403, ""}
+				return apiCallResponse{StatusCode: 403, Body: ""}
 			}
 			bases++
 			return baseResponse("direct", r)
@@ -332,10 +332,10 @@ func TestWeeklyPassthrough(t *testing.T) {
 			advanced string
 			wantUA   string
 		}{
-			{"denied", apiCallResponse{403, weeklyBody}, `{}`, "antigravity/cli/1.5.29"},
-			{"throttled", apiCallResponse{429, weeklyBody}, `{"antigravity_user_agent":"   "}`, "antigravity/cli/1.5.29"},
-			{"malformed", apiCallResponse{200, `{"groups":`}, `{"antigravity_user_agent":" antigravity/cli/2.0.0 "}`, "antigravity/cli/2.0.0"},
-			{"empty", apiCallResponse{200, `{"groups":[{"buckets":[{"window":"5h","remainingFraction":0.7}]}]}`}, `{}`, "antigravity/cli/1.5.29"},
+			{"denied", apiCallResponse{StatusCode: 403, Body: weeklyBody}, `{}`, "antigravity/cli/1.5.29"},
+			{"throttled", apiCallResponse{StatusCode: 429, Body: weeklyBody}, `{"antigravity_user_agent":"   "}`, "antigravity/cli/1.5.29"},
+			{"malformed", apiCallResponse{StatusCode: 200, Body: `{"groups":`}, `{"antigravity_user_agent":" antigravity/cli/2.0.0 "}`, "antigravity/cli/2.0.0"},
+			{"empty", apiCallResponse{StatusCode: 200, Body: `{"groups":[{"buckets":[{"window":"5h","remainingFraction":0.7}]}]}`}, `{}`, "antigravity/cli/1.5.29"},
 		} {
 			t.Run(base+"/"+tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
