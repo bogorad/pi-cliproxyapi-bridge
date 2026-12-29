@@ -1401,3 +1401,29 @@ func TestBuildUsageNativeKeyDecodesGroupsAndKeysIndividually(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildUsageNativeKeyQuotaReadPanicRecovered(t *testing.T) {
+	previous := nativeQuotaFetcher
+	nativeQuotaFetcher = func(ctx context.Context, cfg pluginConfig, authIndex string) ([]quotaGroup, error) {
+		if authIndex == "claude-idx" {
+			panic("boom-secret-panic")
+		}
+		return fetchFireworksNexusQuota(ctx, cfg, authIndex)
+	}
+	t.Cleanup(func() { nativeQuotaFetcher = previous })
+
+	f := newNexusFixture(t)
+	doc := f.buildUsage(t)
+	if len(doc.Accounts) != 2 {
+		t.Fatalf("accounts = %+v, want two accounts", doc.Accounts)
+	}
+	if doc.Accounts[0].Error != "" || len(doc.Accounts[0].Groups) != 2 {
+		t.Fatalf("codex account = %+v, want its quota intact", doc.Accounts[0])
+	}
+	if doc.Accounts[1].Error != "Fireworks Nexus quota read failed" || len(doc.Accounts[1].Groups) != 0 {
+		t.Fatalf("claude account = %+v, want the fixed panic error", doc.Accounts[1])
+	}
+	if strings.Contains(doc.Accounts[1].Error, "boom-secret-panic") {
+		t.Fatalf("panic value leaked into the error: %q", doc.Accounts[1].Error)
+	}
+}

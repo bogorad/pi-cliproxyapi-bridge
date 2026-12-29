@@ -159,6 +159,9 @@ type nativeQuotaResult struct {
 	at     time.Time
 }
 
+// nativeQuotaFetcher reads one native connection quota; tests replace it.
+var nativeQuotaFetcher = fetchFireworksNexusQuota
+
 // collectNativeKeyAccounts lists every Codex and Claude native key connection
 // as its own account, in configuration order: codex groups first, then claude.
 // A connection whose group base URL targets Fireworks Nexus is supported and
@@ -198,7 +201,12 @@ func collectNativeKeyAccounts(ctx context.Context, cfg pluginConfig, routing *ro
 		wg.Add(1)
 		go func(job nativeJob) {
 			defer wg.Done()
-			groups, err := fetchFireworksNexusQuota(ctx, cfg, job.authIndex)
+			defer func() {
+				if r := recover(); r != nil {
+					results[job.index] = nativeQuotaResult{err: errors.New("Fireworks Nexus quota read failed")}
+				}
+			}()
+			groups, err := nativeQuotaFetcher(ctx, cfg, job.authIndex)
 			results[job.index] = nativeQuotaResult{groups: groups, err: err, at: time.Now()}
 		}(job)
 	}
