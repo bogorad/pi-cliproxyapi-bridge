@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -20,20 +21,23 @@ const (
 	fireworksNexusUserAgent = "pi-bridge/" + pluginVersion
 )
 
-// Native key groups carry no api-key field here either, so a raw provider key
-// never enters plugin memory. Only the routing index and base URL are read.
+// The management reply body can contain the raw provider key for a short
+// time, but these types do not decode it, so the plugin never keeps it.
 type nexusKey struct {
-	BaseURL         string `json:"base-url"`
-	AuthIndex       string `json:"auth_index"`
-	LegacyAuthIndex string `json:"auth-index"`
-	Disabled        bool   `json:"disabled"`
+	AuthIndex       string   `json:"auth_index"`
+	LegacyAuthIndex string   `json:"auth-index"`
+	Priority        *flexInt `json:"priority"`
+	Weight          *flexInt `json:"weight"`
+	ExcludedModels  []string `json:"excluded-models"`
 }
 
 type nexusGroup struct {
-	Name     string     `json:"name"`
-	BaseURL  string     `json:"base-url"`
-	Disabled bool       `json:"disabled"`
-	Keys     []nexusKey `json:"keys"`
+	Name           string     `json:"name"`
+	BaseURL        string     `json:"base-url"`
+	Priority       *flexInt   `json:"priority"`
+	Weight         *flexInt   `json:"weight"`
+	ExcludedModels []string   `json:"excluded-models"`
+	Keys           []nexusKey `json:"keys"`
 }
 
 var nexusUserNamePattern = regexp.MustCompile(`^accounts/[^/\s?#%]+/users/[^/\s?#%]+$`)
@@ -56,6 +60,8 @@ func fireworksNexusIsAPIBase(baseURL string) bool {
 }
 
 func fetchNexusGroups(ctx context.Context, cfg pluginConfig) (codex, claude []nexusGroup) {
+	// A 404 means no groups. Other read errors also mean no groups; the plugin
+	// has no host log helper, so they are not logged.
 	if err := cfg.getManagementJSON(ctx, "", "/config/api-keys/codex", &codex, nil); err != nil {
 		codex = nil
 	}
@@ -65,10 +71,17 @@ func fetchNexusGroups(ctx context.Context, cfg pluginConfig) (codex, claude []ne
 	return codex, claude
 }
 
+type nativeQuotaResult struct {
+	groups []quotaGroup
+	err    error
+	at     time.Time
+}
+
 // collectNativeKeyAccounts lists every Codex and Claude native key connection
 // as its own account, in configuration order: codex groups first, then claude.
-// A connection whose base URL targets Fireworks Nexus is supported and reads
-// its own quota; any other connection is listed as unsupported.
+// A connection whose group base URL targets Fireworks Nexus is supported and
+// reads its own quota concurrently; any other connection is listed as
+// unsupported.
 func collectNativeKeyAccounts(ctx context.Context, cfg pluginConfig, routing *routingSnapshot, files []authFile, unsupported map[string]bool) []usageAccount {
 	codexGroups, claudeGroups := fetchNexusGroups(ctx, cfg)
 	seen := make(map[string]bool)
@@ -79,12 +92,49 @@ func collectNativeKeyAccounts(ctx context.Context, cfg pluginConfig, routing *ro
 	}
 
 	var accounts []usageAccount
-	accounts = append(accounts, collectNativeKeyGroups(ctx, cfg, routing, seen, unsupported, codexGroups, "codex-api-key")...)
-	accounts = append(accounts, collectNativeKeyGroups(ctx, cfg, routing, seen, unsupported, claudeGroups, "claude-api-key")...)
+	accounts = append(accounts, collectNativeKeyGroupAccounts(codexGroups, "codex-api-key", seen, routing, unsupported)...)
+	accounts = append(accounts, collectNativeKeyGroupAccounts(claudeGroups, "claude-api-key", seen, routing, unsupported)...)
+
+	type nativeJob struct {
+		index     int
+		authIndex string
+	}
+	var jobs []nativeJob
+	for i := range accounts {
+		if accounts[i].Disabled || !accounts[i].Supported {
+			continue
+		}
+		jobs = append(jobs, nativeJob{index: i, authIndex: accounts[i].AuthIndex})
+	}
+	if len(jobs) == 0 {
+		return accounts
+	}
+
+	results := make([]nativeQuotaResult, len(accounts))
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		wg.Add(1)
+		go func(job nativeJob) {
+			defer wg.Done()
+			groups, err := fetchFireworksNexusQuota(ctx, cfg, job.authIndex)
+			results[job.index] = nativeQuotaResult{groups: groups, err: err, at: time.Now()}
+		}(job)
+	}
+	wg.Wait()
+
+	for _, job := range jobs {
+		result := results[job.index]
+		if result.err != nil {
+			accounts[job.index].Error = result.err.Error()
+			continue
+		}
+		accounts[job.index].Groups = result.groups
+		accounts[job.index].observation.at = result.at
+	}
 	return accounts
 }
 
-func collectNativeKeyGroups(ctx context.Context, cfg pluginConfig, routing *routingSnapshot, seen map[string]bool, unsupported map[string]bool, groups []nexusGroup, fallbackProvider string) []usageAccount {
+func collectNativeKeyGroupAccounts(groups []nexusGroup, fallbackProvider string, seen map[string]bool, routing *routingSnapshot, unsupported map[string]bool) []usageAccount {
 	var accounts []usageAccount
 	for _, group := range groups {
 		totalKeys := len(group.Keys)
@@ -95,13 +145,9 @@ func collectNativeKeyGroups(ctx context.Context, cfg pluginConfig, routing *rout
 			}
 			seen[authIndex] = true
 
-			base := group.BaseURL
-			if strings.TrimSpace(key.BaseURL) != "" {
-				base = key.BaseURL
-			}
 			provider := fallbackProvider
 			supported := false
-			if fireworksNexusIsAPIBase(base) {
+			if fireworksNexusIsAPIBase(group.BaseURL) {
 				provider = fireworksNexusProvider
 				supported = true
 			} else {
@@ -110,14 +156,42 @@ func collectNativeKeyGroups(ctx context.Context, cfg pluginConfig, routing *rout
 
 			label := provider
 			if name := strings.TrimSpace(group.Name); name != "" {
-				label = maskEmail(name)
+				if strings.Contains(name, "@") {
+					label = maskEmail(name)
+				} else {
+					label = name
+				}
 			}
 			if totalKeys > 1 {
 				label = fmt.Sprintf("%s#%d", label, i+1)
 			}
 
+			priority := group.Priority.intOr(0)
+			priority = key.Priority.intOr(priority)
+			weight := group.Weight.intOr(1)
+			weight = key.Weight.intOr(weight)
+			if weight < 0 {
+				weight = 0
+			}
 			if _, found := routing.inputs[authIndex]; !found {
-				routing.inputs[authIndex] = routingInput{id: authIndex, weight: 1}
+				routing.inputs[authIndex] = routingInput{
+					id:       authIndex,
+					provider: fallbackProvider,
+					priority: priority,
+					weight:   weight,
+				}
+			}
+
+			excluded := group.ExcludedModels
+			if key.ExcludedModels != nil {
+				excluded = key.ExcludedModels
+			}
+			disabled := false
+			for _, model := range excluded {
+				if strings.TrimSpace(model) == "*" {
+					disabled = true
+					break
+				}
 			}
 
 			account := usageAccount{
@@ -129,25 +203,11 @@ func collectNativeKeyGroups(ctx context.Context, cfg pluginConfig, routing *rout
 				Supported: supported,
 				Groups:    []quotaGroup{},
 			}
-			if group.Disabled || key.Disabled {
+			if disabled {
 				account.Status = "disabled"
 				account.Disabled = true
 				accounts = append(accounts, account)
 				continue
-			}
-			if !supported {
-				accounts = append(accounts, account)
-				continue
-			}
-
-			// Native connections publish live readings only, without a
-			// history key.
-			quotaGroups, err := fetchFireworksNexusQuota(ctx, cfg, authIndex)
-			if err != nil {
-				account.Error = err.Error()
-			} else {
-				account.Groups = quotaGroups
-				account.observation.at = time.Now()
 			}
 			accounts = append(accounts, account)
 		}

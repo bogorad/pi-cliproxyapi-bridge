@@ -152,9 +152,10 @@ a valid reset time to count as exhausted. As models reset, the bridge
 removes them from history and recomputes the minimum remaining fraction
 and earliest reset from the surviving models. Contract v1 is unchanged.
 
-The 60-second base deadline covers all providers, including OpenCode Go.
-An individual provider timeout allows fallback. If the whole refresh
-times out, the bridge returns HTTP 502 and discards the partial results
+The 60-second base deadline covers the base providers, including OpenCode Go.
+Native Codex and Claude key reads run afterward with their own 10-second budget
+(see below). An individual provider timeout allows fallback. If the base
+refresh times out, the bridge returns HTTP 502 and discards the partial results
 before updating quota history or requesting weekly summaries.
 
 `usage` on v2 also carries `models`: per-provider, per-model token totals
@@ -477,11 +478,11 @@ The bridge lists every connection in the native key groups
 `GET /v8/management/config/api-keys/codex` (OpenAI Responses) and
 `GET /v8/management/config/api-keys/claude` (Anthropic Messages), in
 configuration order: codex groups first, then claude groups. Each key with an
-auth index is its own account. A connection whose effective base URL (a key may
-override the group `base-url`) is `https://api.fireworks.ai` (https, that host,
-no user info, no port other than 443) is a `fireworks-nexus` account, supported
-with its own quota read through its own auth index. Connections that share a
-token or subscription are still listed separately.
+auth index is its own account. A connection whose group `base-url` is
+`https://api.fireworks.ai` (https, that host, no user info, no port other than
+443) is a `fireworks-nexus` account, supported with its own quota read through
+its own auth index. The host schema puts `base-url` on the group, not the key.
+Connections that share a token or subscription are still listed separately.
 
 Any other native connection is listed with provider `codex-api-key` or
 `claude-api-key`, `supported: false`, no groups and no provider request, and its
@@ -490,11 +491,26 @@ provider name is added to `unsupportedProviders`. These provider names never use
 are unaffected. If the credential files already list an auth index, or an
 earlier native key already used it, the repeated auth index is skipped.
 
-Account and Label are the group `name` through `maskEmail`, with `#1`, `#2`
-appended when a group has more than one key; without a group name the provider
-name is used. A disabled group or key is listed as a disabled account without a
-request. A failure on one connection stays on that account and the other
-accounts keep their groups.
+Account and Label are the group `name`, unchanged unless it contains `@`, in
+which case it goes through `maskEmail`; `#1`, `#2` are appended when a group has
+more than one key. Without a group name the provider name is used. The host has
+no `disabled` field on these keys: a group or key whose `excluded-models`
+contains `*` (a key value replaces the group value) is listed as a disabled
+account without a request. A failure on one connection stays on that account
+and the other accounts keep their groups.
+
+Native routing inputs carry the group/key `priority` and `weight` (key before
+group, defaults as for auth files) and use the `codex-api-key` or
+`claude-api-key` provider, keeping the two protocols in separate pools so the
+`codex` and `claude` login accounts keep their routing shares.
+
+The native list reads and all of their quota reads run after the base deadline
+with their own 10-second budget, one goroutine per connection, so a slow
+Fireworks connection cannot delay or fail the other quotas. A timed-out
+connection stays in the document with a fixed error and no groups; a list read
+that times out leaves the document valid without native accounts. A 404 list
+read means no groups. The plugin has no host log helper, so other list read
+errors are treated the same way and are not logged.
 
 For each enabled `fireworks-nexus` connection, the quota read uses three GET
 requests through the management `/api-call` passthrough with `$TOKEN$`:
@@ -510,8 +526,11 @@ removes the other. `remainingFraction = 1 - usedPercent / 100` (more than 100
 reports 0) and `resetTime` is the window's `endTime` in UTC RFC 3339. Unknown
 windows, missing or invalid `usedPercent` and non-RFC 3339 `endTime` values are
 omitted; a read with no usable window is reported as no quota reading. The
-token, account id, email and user name never enter an error, a log, the cache
-or the document.
+management reply body can contain the raw provider key for a short time, but
+the plugin does not decode or keep it. The token, account id, email and user
+name never enter a plugin error, the cache or the document; when a request
+fails, the host can write a request URL with the account id and email to its
+own debug log.
 
 ### Antigravity weekly quota
 

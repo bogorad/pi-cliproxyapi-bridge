@@ -158,6 +158,11 @@ const (
 	weeklyBudget    = 2 * time.Second
 )
 
+// nativeBudget bounds the native Codex and Claude key list reads and all of
+// their quota reads. It is separate from the base deadline so a slow native
+// connection cannot delay or fail the other quotas.
+var nativeBudget = 10 * time.Second
+
 func resetPassed(value string, now time.Time) bool {
 	reset := parseResetTime(value)
 	return !reset.IsZero() && !reset.After(now)
@@ -270,13 +275,18 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 	}
 
 	doc.Accounts = append(doc.Accounts, collectOpenCodeGoAccounts(ctx, cfg, &routing, compat)...)
-	doc.Accounts = append(doc.Accounts, collectNativeKeyAccounts(ctx, cfg, &routing, files, unsupported)...)
 
 	// Do not publish even the early observations of a truncated refresh.
 	if err := ctx.Err(); err != nil {
 		return usageDocument{}, err
 	}
 	cancel()
+
+	// Native key reads run after the base deadline with their own budget, so
+	// a slow Fireworks connection cannot delay or fail the other quotas.
+	nativeCtx, nativeCancel := context.WithTimeout(parent, nativeBudget)
+	doc.Accounts = append(doc.Accounts, collectNativeKeyAccounts(nativeCtx, cfg, &routing, files, unsupported)...)
+	nativeCancel()
 	for _, account := range doc.Accounts {
 		if len(account.Groups) > 0 {
 			paceStore.recordGroups(account.AuthIndex, account.Groups, account.observation.at, cfg.paceLookback())

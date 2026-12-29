@@ -28,6 +28,8 @@ const (
 	nexusClaudeUser      = "accounts/" + nexusClaudeAccountID + "/users/" + nexusClaudeUserID
 )
 
+const nexusCodexLoginBody = `{"rate_limit":{"primary_window":{"used_percent":10,"reset_at":4102444800,"limit_window_seconds":18000}}}`
+
 func nexusDefaultSecrets() []string {
 	return []string{
 		nexusTestToken,
@@ -37,19 +39,24 @@ func nexusDefaultSecrets() []string {
 }
 
 type nexusTestKey struct {
-	BaseURL         string `json:"base-url,omitempty"`
 	AuthIndex       string `json:"auth_index,omitempty"`
 	LegacyAuthIndex string `json:"auth-index,omitempty"`
 	APIKey          string `json:"api-key,omitempty"`
-	Disabled        bool   `json:"disabled,omitempty"`
+	Priority        *int   `json:"priority,omitempty"`
+	Weight          *int   `json:"weight,omitempty"`
+	ExcludedModels  any    `json:"excluded-models,omitempty"`
 }
 
 type nexusTestGroup struct {
-	Name     string         `json:"name,omitempty"`
-	BaseURL  string         `json:"base-url,omitempty"`
-	Disabled bool           `json:"disabled"`
-	Keys     []nexusTestKey `json:"keys"`
+	Name           string         `json:"name,omitempty"`
+	BaseURL        string         `json:"base-url,omitempty"`
+	Priority       *int           `json:"priority,omitempty"`
+	Weight         *int           `json:"weight,omitempty"`
+	ExcludedModels any            `json:"excluded-models,omitempty"`
+	Keys           []nexusTestKey `json:"keys"`
 }
+
+func nexusInt(v int) *int { return &v }
 
 func nexusGroupsJSON(t *testing.T, groups ...nexusTestGroup) string {
 	t.Helper()
@@ -101,18 +108,23 @@ type nexusFixture struct {
 
 	// responses maps auth index -> step ("verify", "users", "plan") -> reply.
 	responses map[string]map[string]apiCallResponse
+
+	codexLoginBody    string
+	hangNexus         bool
+	hangCodexList     bool
+	apiCallHTTPStatus int
 }
 
 func newNexusFixture(t *testing.T) *nexusFixture {
 	t.Helper()
 	f := &nexusFixture{
 		codexBody: nexusGroupsJSON(t, nexusTestGroup{
-			Name:    "responses@example.test",
+			Name:    "fireworks-responses",
 			BaseURL: "https://api.fireworks.ai",
 			Keys:    []nexusTestKey{{AuthIndex: "codex-idx", APIKey: nexusTestToken}},
 		}),
 		claudeBody: nexusGroupsJSON(t, nexusTestGroup{
-			Name:    "messages@example.test",
+			Name:    "fireworks-messages",
 			BaseURL: "https://api.fireworks.ai/v1",
 			Keys:    []nexusTestKey{{AuthIndex: "claude-idx", APIKey: nexusTestToken}},
 		}),
@@ -141,6 +153,14 @@ func (f *nexusFixture) writeBody(w http.ResponseWriter, body string, status int)
 	_, _ = w.Write([]byte(body))
 }
 
+func hangRequest(w http.ResponseWriter, r *http.Request) {
+	select {
+	case <-r.Context().Done():
+	case <-time.After(5 * time.Second):
+	}
+	w.WriteHeader(http.StatusGatewayTimeout)
+}
+
 func (f *nexusFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method + " " + r.URL.Path {
 	case "GET /v8/management/credentials":
@@ -150,6 +170,10 @@ func (f *nexusFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET /v8/management/config/api-keys/openai-compatibility":
 		f.writeBody(w, f.providers, 0)
 	case "GET /v8/management/config/api-keys/codex":
+		if f.hangCodexList {
+			hangRequest(w, r)
+			return
+		}
 		f.writeBody(w, f.codexBody, f.codexStatus)
 	case "GET /v8/management/config/api-keys/claude":
 		f.writeBody(w, f.claudeBody, f.claudeStatus)
@@ -170,6 +194,15 @@ func (f *nexusFixture) handleAPICall(w http.ResponseWriter, r *http.Request) {
 	f.calls = append(f.calls, req)
 	f.mu.Unlock()
 
+	if f.hangNexus && strings.HasPrefix(req.URL, fireworksNexusAPIBase) {
+		hangRequest(w, r)
+		return
+	}
+	if f.apiCallHTTPStatus != 0 {
+		w.WriteHeader(f.apiCallHTTPStatus)
+		return
+	}
+
 	var resp apiCallResponse
 	switch {
 	case req.URL == fireworksNexusAPIBase+"/verifyApiKey":
@@ -180,8 +213,13 @@ func (f *nexusFixture) handleAPICall(w http.ResponseWriter, r *http.Request) {
 		resp = f.stepResponse(req.AuthIndex, "plan")
 	case req.URL == openCodeGoQuotaURL:
 		resp = apiCallResponse{StatusCode: http.StatusOK, Body: `{"usage":{"monthly":{"percent":10}}}`}
-	case req.URL == "https://chatgpt.com/backend-api/wham/usage",
-		req.URL == "https://api.anthropic.com/api/oauth/usage":
+	case req.URL == "https://chatgpt.com/backend-api/wham/usage":
+		if f.codexLoginBody != "" {
+			resp = apiCallResponse{StatusCode: http.StatusOK, Body: f.codexLoginBody}
+		} else {
+			resp = apiCallResponse{StatusCode: http.StatusUnauthorized}
+		}
+	case req.URL == "https://api.anthropic.com/api/oauth/usage":
 		resp = apiCallResponse{StatusCode: http.StatusUnauthorized}
 	default:
 		http.Error(w, "unexpected url", http.StatusBadRequest)
@@ -235,6 +273,13 @@ func (f *nexusFixture) buildUsage(t *testing.T) usageDocument {
 	return doc
 }
 
+func useNativeBudget(t *testing.T, budget time.Duration) {
+	t.Helper()
+	previous := nativeBudget
+	nativeBudget = budget
+	t.Cleanup(func() { nativeBudget = previous })
+}
+
 func assertNoNexusSecrets(t *testing.T, text string) {
 	t.Helper()
 	for _, secret := range nexusDefaultSecrets() {
@@ -279,13 +324,11 @@ func TestBuildUsageNativeKeyConnectionsListsEveryConnection(t *testing.T) {
 	}
 
 	codex, claude := doc.Accounts[0], doc.Accounts[1]
-	wantCodexLabel := maskEmail("responses@example.test")
-	wantClaudeLabel := maskEmail("messages@example.test")
-	if codex.Provider != fireworksNexusProvider || codex.Account != wantCodexLabel || codex.Label != wantCodexLabel ||
+	if codex.Provider != fireworksNexusProvider || codex.Account != "fireworks-responses" || codex.Label != "fireworks-responses" ||
 		codex.AuthIndex != "codex-idx" || codex.Status != "active" || codex.Disabled || !codex.Supported || codex.Error != "" {
 		t.Fatalf("codex account = %+v", codex)
 	}
-	if claude.Provider != fireworksNexusProvider || claude.Account != wantClaudeLabel || claude.Label != wantClaudeLabel ||
+	if claude.Provider != fireworksNexusProvider || claude.Account != "fireworks-messages" || claude.Label != "fireworks-messages" ||
 		claude.AuthIndex != "claude-idx" || claude.Status != "active" || claude.Disabled || !claude.Supported || claude.Error != "" {
 		t.Fatalf("claude account = %+v", claude)
 	}
@@ -297,29 +340,43 @@ func TestBuildUsageNativeKeyConnectionsListsEveryConnection(t *testing.T) {
 	if len(calls) != 6 {
 		t.Fatalf("api calls = %d, want 6", len(calls))
 	}
-	wantURLs := []string{
-		fireworksNexusAPIBase + "/verifyApiKey",
-		fireworksNexusAPIBase + "/v1/accounts/" + nexusCodexAccountID + "/users?filter=email%3D%22dev%40example.test%22&pageSize=2",
-		fireworksNexusAPIBase + "/v1/" + nexusCodexUser + "/nexusPlanUsage",
-		fireworksNexusAPIBase + "/verifyApiKey",
-		fireworksNexusAPIBase + "/v1/accounts/" + nexusClaudeAccountID + "/users?filter=email%3D%22ops%40example.test%22&pageSize=2",
-		fireworksNexusAPIBase + "/v1/" + nexusClaudeUser + "/nexusPlanUsage",
+	byIndex := map[string][]apiCallRequest{}
+	for _, call := range calls {
+		byIndex[call.AuthIndex] = append(byIndex[call.AuthIndex], call)
 	}
-	wantIndexes := []string{"codex-idx", "codex-idx", "codex-idx", "claude-idx", "claude-idx", "claude-idx"}
-	for i, call := range calls {
-		if call.AuthIndex != wantIndexes[i] || call.Method != http.MethodGet || call.URL != wantURLs[i] {
-			t.Fatalf("call[%d] = %+v, want auth %s URL %s", i, call, wantIndexes[i], wantURLs[i])
+	wantURLs := map[string][]string{
+		"codex-idx": {
+			fireworksNexusAPIBase + "/verifyApiKey",
+			fireworksNexusAPIBase + "/v1/accounts/" + nexusCodexAccountID + "/users?filter=email%3D%22dev%40example.test%22&pageSize=2",
+			fireworksNexusAPIBase + "/v1/" + nexusCodexUser + "/nexusPlanUsage",
+		},
+		"claude-idx": {
+			fireworksNexusAPIBase + "/verifyApiKey",
+			fireworksNexusAPIBase + "/v1/accounts/" + nexusClaudeAccountID + "/users?filter=email%3D%22ops%40example.test%22&pageSize=2",
+			fireworksNexusAPIBase + "/v1/" + nexusClaudeUser + "/nexusPlanUsage",
+		},
+	}
+	for authIndex, urls := range wantURLs {
+		got := byIndex[authIndex]
+		if len(got) != 3 {
+			t.Fatalf("%s api calls = %d, want 3", authIndex, len(got))
 		}
-		if call.Header["Authorization"] != "Bearer $TOKEN$" || call.Header["Accept"] != "application/json" ||
-			call.Header["User-Agent"] != "pi-bridge/"+pluginVersion {
-			t.Fatalf("call[%d] headers = %+v", i, call.Header)
+		for i, call := range got {
+			if call.Method != http.MethodGet || call.URL != urls[i] {
+				t.Fatalf("%s call[%d] = %+v, want URL %s", authIndex, i, call, urls[i])
+			}
+			if call.Header["Authorization"] != "Bearer $TOKEN$" || call.Header["Accept"] != "application/json" ||
+				call.Header["User-Agent"] != "pi-bridge/"+pluginVersion {
+				t.Fatalf("%s call[%d] headers = %+v", authIndex, i, call.Header)
+			}
 		}
 	}
 
-	for _, index := range []string{"codex-idx", "claude-idx"} {
-		if input, ok := doc.routing.inputs[index]; !ok || input.weight != 1 {
-			t.Fatalf("routing input for %s = %+v, %v", index, input, ok)
-		}
+	if input, ok := doc.routing.inputs["codex-idx"]; !ok || input.provider != "codex-api-key" || input.priority != 0 || input.weight != 1 {
+		t.Fatalf("routing input for codex-idx = %+v, %v", input, ok)
+	}
+	if input, ok := doc.routing.inputs["claude-idx"]; !ok || input.provider != "claude-api-key" || input.priority != 0 || input.weight != 1 {
+		t.Fatalf("routing input for claude-idx = %+v, %v", input, ok)
 	}
 
 	raw, err := json.Marshal(doc)
@@ -367,18 +424,23 @@ func TestBuildUsageNativeKeyConnectionFailureIsolated(t *testing.T) {
 	if len(calls) != 4 {
 		t.Fatalf("api calls = %d, want 4", len(calls))
 	}
-	if calls[3].AuthIndex != "claude-idx" {
-		t.Fatalf("last call = %+v, want claude-idx", calls[3])
+	counts := map[string]int{}
+	for _, call := range calls {
+		counts[call.AuthIndex]++
+	}
+	if counts["codex-idx"] != 3 || counts["claude-idx"] != 1 {
+		t.Fatalf("api calls by index = %v, want codex 3 and claude 1", counts)
 	}
 	assertNoNexusSecrets(t, doc.Accounts[1].Error)
 }
 
 func TestBuildUsageNativeKeyConnectionsDisabled(t *testing.T) {
-	t.Run("disabled group", func(t *testing.T) {
+	t.Run("group excluded-models star", func(t *testing.T) {
 		f := newNexusFixture(t)
 		f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
-			Name: "responses@example.test", BaseURL: "https://api.fireworks.ai", Disabled: true,
-			Keys: []nexusTestKey{{AuthIndex: "codex-idx"}},
+			Name: "fireworks-responses", BaseURL: "https://api.fireworks.ai",
+			ExcludedModels: []string{"*"},
+			Keys:           []nexusTestKey{{AuthIndex: "codex-idx"}},
 		})
 		doc := f.buildUsage(t)
 		if len(doc.Accounts) != 2 {
@@ -403,11 +465,11 @@ func TestBuildUsageNativeKeyConnectionsDisabled(t *testing.T) {
 		}
 	})
 
-	t.Run("disabled key", func(t *testing.T) {
+	t.Run("key excluded-models star", func(t *testing.T) {
 		f := newNexusFixture(t)
 		f.claudeBody = nexusGroupsJSON(t, nexusTestGroup{
-			Name: "messages@example.test", BaseURL: "https://api.fireworks.ai",
-			Keys: []nexusTestKey{{AuthIndex: "claude-idx", Disabled: true}},
+			Name: "fireworks-messages", BaseURL: "https://api.fireworks.ai",
+			Keys: []nexusTestKey{{AuthIndex: "claude-idx", ExcludedModels: []string{"*"}}},
 		})
 		doc := f.buildUsage(t)
 		if len(doc.Accounts) != 2 {
@@ -428,15 +490,41 @@ func TestBuildUsageNativeKeyConnectionsDisabled(t *testing.T) {
 		}
 	})
 
+	t.Run("key excluded-models replaces group", func(t *testing.T) {
+		f := newNexusFixture(t)
+		f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
+			Name: "fireworks-responses", BaseURL: "https://api.fireworks.ai",
+			ExcludedModels: []string{"*"},
+			Keys:           []nexusTestKey{{AuthIndex: "codex-idx", ExcludedModels: []string{}}},
+		})
+		f.claudeBody = nexusGroupsJSON(t, nexusTestGroup{
+			Name: "fireworks-messages", BaseURL: "https://api.fireworks.ai",
+			ExcludedModels: []string{},
+			Keys:           []nexusTestKey{{AuthIndex: "claude-idx", ExcludedModels: []string{"*"}}},
+		})
+		doc := f.buildUsage(t)
+		if len(doc.Accounts) != 2 {
+			t.Fatalf("accounts = %+v, want two accounts", doc.Accounts)
+		}
+		if doc.Accounts[0].Disabled || len(doc.Accounts[0].Groups) != 2 {
+			t.Fatalf("codex key should override group exclusion: %+v", doc.Accounts[0])
+		}
+		if !doc.Accounts[1].Disabled || len(doc.Accounts[1].Groups) != 0 {
+			t.Fatalf("claude key should be disabled: %+v", doc.Accounts[1])
+		}
+	})
+
 	t.Run("all disabled", func(t *testing.T) {
 		f := newNexusFixture(t)
 		f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
-			Name: "responses@example.test", BaseURL: "https://api.fireworks.ai", Disabled: true,
-			Keys: []nexusTestKey{{AuthIndex: "codex-idx"}},
+			Name: "fireworks-responses", BaseURL: "https://api.fireworks.ai",
+			ExcludedModels: []string{"*"},
+			Keys:           []nexusTestKey{{AuthIndex: "codex-idx"}},
 		})
 		f.claudeBody = nexusGroupsJSON(t, nexusTestGroup{
-			Name: "messages@example.test", BaseURL: "https://api.fireworks.ai", Disabled: true,
-			Keys: []nexusTestKey{{AuthIndex: "claude-idx"}},
+			Name: "fireworks-messages", BaseURL: "https://api.fireworks.ai",
+			ExcludedModels: []string{"*"},
+			Keys:           []nexusTestKey{{AuthIndex: "claude-idx"}},
 		})
 		doc := f.buildUsage(t)
 		if len(doc.Accounts) != 2 {
@@ -463,7 +551,7 @@ func TestBuildUsageNativeKeyConnectionsDisabled(t *testing.T) {
 func TestBuildUsageNativeKeyGroupMultipleKeys(t *testing.T) {
 	f := newNexusFixture(t)
 	f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
-		Name: "shared@example.test", BaseURL: "https://api.fireworks.ai",
+		Name: "fireworks-responses", BaseURL: "https://api.fireworks.ai",
 		Keys: []nexusTestKey{{AuthIndex: "k1"}, {AuthIndex: "k2"}},
 	})
 	f.claudeBody = `[]`
@@ -474,11 +562,10 @@ func TestBuildUsageNativeKeyGroupMultipleKeys(t *testing.T) {
 	if len(doc.Accounts) != 2 {
 		t.Fatalf("accounts = %+v, want two accounts", doc.Accounts)
 	}
-	wantLabel := maskEmail("shared@example.test")
-	if doc.Accounts[0].Label != wantLabel+"#1" || doc.Accounts[0].AuthIndex != "k1" {
+	if doc.Accounts[0].Label != "fireworks-responses#1" || doc.Accounts[0].AuthIndex != "k1" {
 		t.Fatalf("account[0] = %+v", doc.Accounts[0])
 	}
-	if doc.Accounts[1].Label != wantLabel+"#2" || doc.Accounts[1].AuthIndex != "k2" {
+	if doc.Accounts[1].Label != "fireworks-responses#2" || doc.Accounts[1].AuthIndex != "k2" {
 		t.Fatalf("account[1] = %+v", doc.Accounts[1])
 	}
 	requireNexusGroups(t, doc.Accounts[0].Groups, 0.9, 0.8)
@@ -488,36 +575,51 @@ func TestBuildUsageNativeKeyGroupMultipleKeys(t *testing.T) {
 	}
 }
 
-func TestBuildUsageNativeKeyUnnamedGroupUsesProviderName(t *testing.T) {
-	f := newNexusFixture(t)
-	f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
-		BaseURL: "https://api.fireworks.ai",
-		Keys:    []nexusTestKey{{AuthIndex: "codex-idx"}},
+func TestBuildUsageNativeKeyLabels(t *testing.T) {
+	t.Run("unnamed group uses provider name", func(t *testing.T) {
+		f := newNexusFixture(t)
+		f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
+			BaseURL: "https://api.fireworks.ai",
+			Keys:    []nexusTestKey{{AuthIndex: "codex-idx"}},
+		})
+		f.claudeBody = nexusGroupsJSON(t, nexusTestGroup{
+			BaseURL: "https://api.anthropic.com",
+			Keys:    []nexusTestKey{{AuthIndex: "other-claude"}},
+		})
+		doc := f.buildUsage(t)
+		if len(doc.Accounts) != 2 {
+			t.Fatalf("accounts = %+v, want two accounts", doc.Accounts)
+		}
+		if doc.Accounts[0].Provider != fireworksNexusProvider || doc.Accounts[0].Label != fireworksNexusProvider {
+			t.Fatalf("unnamed Nexus account = %+v", doc.Accounts[0])
+		}
+		if doc.Accounts[1].Provider != "claude-api-key" || doc.Accounts[1].Label != "claude-api-key" {
+			t.Fatalf("unnamed unsupported account = %+v", doc.Accounts[1])
+		}
 	})
-	f.claudeBody = nexusGroupsJSON(t, nexusTestGroup{
-		BaseURL: "https://api.anthropic.com",
-		Keys:    []nexusTestKey{{AuthIndex: "other-claude"}},
+
+	t.Run("email-like group name is masked", func(t *testing.T) {
+		f := newNexusFixture(t)
+		f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
+			Name: "team@example.test", BaseURL: "https://api.fireworks.ai",
+			Keys: []nexusTestKey{{AuthIndex: "codex-idx"}},
+		})
+		f.claudeBody = `[]`
+		doc := f.buildUsage(t)
+		if len(doc.Accounts) != 1 || doc.Accounts[0].Label != maskEmail("team@example.test") {
+			t.Fatalf("accounts = %+v", doc.Accounts)
+		}
 	})
-	doc := f.buildUsage(t)
-	if len(doc.Accounts) != 2 {
-		t.Fatalf("accounts = %+v, want two accounts", doc.Accounts)
-	}
-	if doc.Accounts[0].Provider != fireworksNexusProvider || doc.Accounts[0].Label != fireworksNexusProvider {
-		t.Fatalf("unnamed Nexus account = %+v", doc.Accounts[0])
-	}
-	if doc.Accounts[1].Provider != "claude-api-key" || doc.Accounts[1].Label != "claude-api-key" {
-		t.Fatalf("unnamed unsupported account = %+v", doc.Accounts[1])
-	}
 }
 
 func TestBuildUsageNativeKeyNonNexusUnsupported(t *testing.T) {
 	f := newNexusFixture(t)
 	f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
-		Name: "responses-other@example.test", BaseURL: "https://api.openai.com/v1",
+		Name: "codex-other", BaseURL: "https://api.openai.com/v1",
 		Keys: []nexusTestKey{{AuthIndex: "other-codex"}},
 	})
 	f.claudeBody = nexusGroupsJSON(t, nexusTestGroup{
-		Name: "messages-other@example.test", BaseURL: "https://api.anthropic.com",
+		Name: "claude-other", BaseURL: "https://api.anthropic.com",
 		Keys: []nexusTestKey{{AuthIndex: "other-claude"}},
 	})
 
@@ -528,12 +630,12 @@ func TestBuildUsageNativeKeyNonNexusUnsupported(t *testing.T) {
 	codex, claude := doc.Accounts[0], doc.Accounts[1]
 	if codex.Provider != "codex-api-key" || codex.Provider == "codex" || codex.Supported ||
 		codex.Status != "active" || codex.Disabled || codex.Error != "" || len(codex.Groups) != 0 ||
-		codex.AuthIndex != "other-codex" || codex.Label != maskEmail("responses-other@example.test") {
+		codex.AuthIndex != "other-codex" || codex.Label != "codex-other" {
 		t.Fatalf("unsupported codex account = %+v", codex)
 	}
 	if claude.Provider != "claude-api-key" || claude.Provider == "claude" || claude.Supported ||
 		claude.Status != "active" || claude.Disabled || claude.Error != "" || len(claude.Groups) != 0 ||
-		claude.AuthIndex != "other-claude" || claude.Label != maskEmail("messages-other@example.test") {
+		claude.AuthIndex != "other-claude" || claude.Label != "claude-other" {
 		t.Fatalf("unsupported claude account = %+v", claude)
 	}
 	if got := len(f.apiCalls()); got != 0 {
@@ -555,34 +657,69 @@ func TestBuildUsageNativeKeyBaseURLRules(t *testing.T) {
 			Keys: []nexusTestKey{{AuthIndex: "c"}}},
 		nexusTestGroup{Name: "port", BaseURL: "https://api.fireworks.ai:8443",
 			Keys: []nexusTestKey{{AuthIndex: "d"}}},
-		nexusTestGroup{Name: "override-in", BaseURL: "https://api.openai.com/v1",
-			Keys: []nexusTestKey{{BaseURL: "https://api.fireworks.ai", AuthIndex: "override-in"}}},
-		nexusTestGroup{Name: "override-out", BaseURL: "https://api.fireworks.ai",
-			Keys: []nexusTestKey{{BaseURL: "https://api.openai.com/v1", AuthIndex: "override-out"}}},
+		nexusTestGroup{Name: "fireworks-responses", BaseURL: "https://API.FIREWORKS.AI:443/v1",
+			Keys: []nexusTestKey{{AuthIndex: "e"}}},
 	)
 	f.claudeBody = `[]`
-	f.responses["override-in"] = nexusAccountResponses("acct-override", "override@example.test", "u-override", nexusPlanBody(10, 20))
+	f.responses["e"] = nexusAccountResponses("acct-e", "e@example.test", "u-e", nexusPlanBody(10, 20))
 
 	doc := f.buildUsage(t)
-	if len(doc.Accounts) != 6 {
-		t.Fatalf("accounts = %+v, want six accounts", doc.Accounts)
+	if len(doc.Accounts) != 5 {
+		t.Fatalf("accounts = %+v, want five accounts", doc.Accounts)
 	}
-	for _, i := range []int{0, 1, 2, 3, 5} {
+	for _, i := range []int{0, 1, 2, 3} {
 		if doc.Accounts[i].Supported || doc.Accounts[i].Provider != "codex-api-key" {
 			t.Fatalf("account[%d] = %+v, want unsupported codex-api-key", i, doc.Accounts[i])
 		}
 	}
 	if doc.Accounts[4].Provider != fireworksNexusProvider || !doc.Accounts[4].Supported {
-		t.Fatalf("override-in account = %+v, want Nexus", doc.Accounts[4])
+		t.Fatalf("account[4] = %+v, want Nexus", doc.Accounts[4])
 	}
 	if got := len(f.apiCalls()); got != 3 {
 		t.Fatalf("api calls = %d, want 3", got)
 	}
 }
 
+func TestBuildUsageNativeKeyRoutingPriorityAndWeight(t *testing.T) {
+	f := newNexusFixture(t)
+	f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
+		Name: "codex-other", BaseURL: "https://api.openai.com/v1",
+		Priority: nexusInt(5),
+		Keys: []nexusTestKey{
+			{AuthIndex: "k1"},
+			{AuthIndex: "k2", Priority: nexusInt(9), Weight: nexusInt(3)},
+			{AuthIndex: "k3", Weight: nexusInt(-3)},
+		},
+	})
+	f.claudeBody = nexusGroupsJSON(t, nexusTestGroup{
+		Name: "claude-other", BaseURL: "https://api.anthropic.com",
+		Weight: nexusInt(4),
+		Keys: []nexusTestKey{
+			{AuthIndex: "c1"},
+			{AuthIndex: "c2", Priority: nexusInt(-2)},
+		},
+	})
+
+	doc := f.buildUsage(t)
+	want := map[string]routingInput{
+		"k1": {provider: "codex-api-key", priority: 5, weight: 1},
+		"k2": {provider: "codex-api-key", priority: 9, weight: 3},
+		"k3": {provider: "codex-api-key", priority: 5, weight: 0},
+		"c1": {provider: "claude-api-key", priority: 0, weight: 4},
+		"c2": {provider: "claude-api-key", priority: -2, weight: 4},
+	}
+	for authIndex, expected := range want {
+		got, ok := doc.routing.inputs[authIndex]
+		if !ok || got.provider != expected.provider || got.priority != expected.priority || got.weight != expected.weight {
+			t.Fatalf("routing input %s = %+v, %v; want %+v", authIndex, got, ok, expected)
+		}
+	}
+}
+
 func TestBuildUsageNativeKeysDoNotChangeOtherAccounts(t *testing.T) {
 	files := `{"files":[` +
-		`{"auth_index":"login-codex","provider":"codex","label":"Login Codex","email":"login-codex@example.test"},` +
+		`{"auth_index":"login-codex-1","provider":"codex","label":"Login Codex 1","email":"login-codex-1@example.test"},` +
+		`{"auth_index":"login-codex-2","provider":"codex","label":"Login Codex 2","email":"login-codex-2@example.test"},` +
 		`{"auth_index":"login-claude","provider":"claude","label":"Login Claude","email":"login-claude@example.test"},` +
 		`{"auth_index":"mystery-idx","provider":"mystery","label":"Mystery"}` +
 		`]}`
@@ -591,22 +728,25 @@ func TestBuildUsageNativeKeysDoNotChangeOtherAccounts(t *testing.T) {
 	baseline.files = files
 	baseline.codexBody = `[]`
 	baseline.claudeBody = `[]`
+	baseline.codexLoginBody = nexusCodexLoginBody
 	baselineDoc := baseline.buildUsage(t)
 
 	full := newNexusFixture(t)
 	full.files = files
+	full.codexLoginBody = nexusCodexLoginBody
 	fullDoc := full.buildUsage(t)
 
-	if len(baselineDoc.Accounts) != 3 {
-		t.Fatalf("baseline accounts = %+v, want three", baselineDoc.Accounts)
+	if len(baselineDoc.Accounts) != 4 {
+		t.Fatalf("baseline accounts = %+v, want four", baselineDoc.Accounts)
 	}
-	if len(fullDoc.Accounts) != 5 {
-		t.Fatalf("full accounts = %+v, want five", fullDoc.Accounts)
+	if len(fullDoc.Accounts) != 6 {
+		t.Fatalf("full accounts = %+v, want six", fullDoc.Accounts)
 	}
-	if fullDoc.Accounts[0].Provider != "codex" || fullDoc.Accounts[1].Provider != "claude" || fullDoc.Accounts[2].Provider != "mystery" {
-		t.Fatalf("credential accounts changed: %+v", fullDoc.Accounts[:3])
+	if fullDoc.Accounts[0].Provider != "codex" || fullDoc.Accounts[1].Provider != "codex" ||
+		fullDoc.Accounts[2].Provider != "claude" || fullDoc.Accounts[3].Provider != "mystery" {
+		t.Fatalf("credential accounts changed: %+v", fullDoc.Accounts[:4])
 	}
-	if fullDoc.Accounts[3].Provider != fireworksNexusProvider || fullDoc.Accounts[4].Provider != fireworksNexusProvider {
+	if fullDoc.Accounts[4].Provider != fireworksNexusProvider || fullDoc.Accounts[5].Provider != fireworksNexusProvider {
 		t.Fatalf("native accounts missing at end: %+v", fullDoc.Accounts)
 	}
 
@@ -621,17 +761,69 @@ func TestBuildUsageNativeKeysDoNotChangeOtherAccounts(t *testing.T) {
 	if string(baselineJSON) != string(fullPrefixJSON) {
 		t.Fatalf("other accounts changed:\n baseline: %s\n     full: %s", baselineJSON, fullPrefixJSON)
 	}
+
+	// The v2 routing of the login accounts stays in the codex/claude pools.
+	baselineShaped := shapedAccounts(t, baselineDoc)
+	fullShaped := shapedAccounts(t, fullDoc)
+	for _, authIndex := range []string{"login-codex-1", "login-codex-2", "login-claude"} {
+		before, after := baselineShaped[authIndex], fullShaped[authIndex]
+		if fmt.Sprint(before.Routing) != fmt.Sprint(after.Routing) ||
+			intPtrValue(before.Priority) != intPtrValue(after.Priority) ||
+			int64PtrValue(before.Weight) != int64PtrValue(after.Weight) {
+			t.Fatalf("routing changed for %s:\n before: %+v %v %v\n  after: %+v %v %v",
+				authIndex, before.Routing, before.Priority, before.Weight, after.Routing, after.Priority, after.Weight)
+		}
+	}
+	if fullDoc.routing.inputs["login-codex-1"].provider != "codex" ||
+		fullDoc.routing.inputs["codex-idx"].provider != "codex-api-key" ||
+		fullDoc.routing.inputs["claude-idx"].provider != "claude-api-key" {
+		t.Fatalf("native keys did not use separate protocol pools: %+v", fullDoc.routing.inputs)
+	}
+}
+
+func intPtrValue(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func int64PtrValue(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func shapedAccounts(t *testing.T, doc usageDocument) map[string]usageAccount {
+	t.Helper()
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extras := usageExtras{}
+	extras.routing = doc.routing
+	shaped := shapeForContract(encoded, contractLatest, authenticatedClient{}, time.Now(), time.Minute, extras)
+	var out usageDocument
+	if err := json.Unmarshal(shaped, &out); err != nil {
+		t.Fatal(err)
+	}
+	accounts := make(map[string]usageAccount, len(out.Accounts))
+	for _, account := range out.Accounts {
+		accounts[account.AuthIndex] = account
+	}
+	return accounts
 }
 
 func TestBuildUsageNativeKeyDuplicateAuthIndex(t *testing.T) {
 	t.Run("across codex and claude", func(t *testing.T) {
 		f := newNexusFixture(t)
 		f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
-			Name: "responses@example.test", BaseURL: "https://api.fireworks.ai",
+			Name: "fireworks-responses", BaseURL: "https://api.fireworks.ai",
 			Keys: []nexusTestKey{{AuthIndex: "dup-idx"}},
 		})
 		f.claudeBody = nexusGroupsJSON(t, nexusTestGroup{
-			Name: "messages@example.test", BaseURL: "https://api.fireworks.ai",
+			Name: "fireworks-messages", BaseURL: "https://api.fireworks.ai",
 			Keys: []nexusTestKey{{AuthIndex: "dup-idx"}},
 		})
 		f.responses["dup-idx"] = nexusAccountResponses("acct-dup", "dup@example.test", "u-dup", nexusPlanBody(10, 20))
@@ -648,7 +840,7 @@ func TestBuildUsageNativeKeyDuplicateAuthIndex(t *testing.T) {
 		f := newNexusFixture(t)
 		f.files = `{"files":[{"auth_index":"dup-idx","provider":"mystery","label":"Mystery"}]}`
 		f.codexBody = nexusGroupsJSON(t, nexusTestGroup{
-			Name: "responses@example.test", BaseURL: "https://api.fireworks.ai",
+			Name: "fireworks-responses", BaseURL: "https://api.fireworks.ai",
 			Keys: []nexusTestKey{{AuthIndex: "dup-idx"}},
 		})
 		f.claudeBody = `[]`
@@ -683,6 +875,79 @@ func TestBuildUsageNativeKeyListFailures(t *testing.T) {
 			t.Fatalf("api calls = %d, want 0", got)
 		}
 	})
+	t.Run("list read hangs", func(t *testing.T) {
+		useNativeBudget(t, 100*time.Millisecond)
+		f := newNexusFixture(t)
+		f.files = `{"files":[{"auth_index":"login-codex","provider":"codex","label":"Login Codex"}]}`
+		f.codexLoginBody = nexusCodexLoginBody
+		f.hangCodexList = true
+		start := time.Now()
+		doc := f.buildUsage(t)
+		elapsed := time.Since(start)
+		if elapsed < 80*time.Millisecond || elapsed > 2*time.Second {
+			t.Fatalf("build took %v, want near native budget", elapsed)
+		}
+		if len(doc.Accounts) != 1 || doc.Accounts[0].Provider != "codex" || len(doc.Accounts[0].Groups) == 0 {
+			t.Fatalf("accounts = %+v, want only the working codex login", doc.Accounts)
+		}
+	})
+}
+
+func TestBuildUsageNativeKeyHangIsolatedFromLoginQuota(t *testing.T) {
+	useNativeBudget(t, 100*time.Millisecond)
+	f := newNexusFixture(t)
+	f.files = `{"files":[{"auth_index":"login-codex","provider":"codex","label":"Login Codex"}]}`
+	f.codexLoginBody = nexusCodexLoginBody
+	f.hangNexus = true
+
+	start := time.Now()
+	doc := f.buildUsage(t)
+	elapsed := time.Since(start)
+	if elapsed < 80*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("build took %v, want near native budget", elapsed)
+	}
+	if len(doc.Accounts) != 3 {
+		t.Fatalf("accounts = %+v, want codex login plus two native accounts", doc.Accounts)
+	}
+	login := doc.Accounts[0]
+	if login.Provider != "codex" || login.Error != "" || len(login.Groups) == 0 {
+		t.Fatalf("codex login quota = %+v", login)
+	}
+	for _, account := range doc.Accounts[1:] {
+		if account.Provider != fireworksNexusProvider || account.Error != "Fireworks Nexus quota request failed" ||
+			len(account.Groups) != 0 {
+			t.Fatalf("native account = %+v, want fixed timeout error", account)
+		}
+	}
+}
+
+func TestBuildUsageNativeKeyManagement502(t *testing.T) {
+	f := newNexusFixture(t)
+	f.apiCallHTTPStatus = http.StatusBadGateway
+	cfg := f.config(t)
+	_, err := fetchFireworksNexusQuota(context.Background(), cfg, "codex-idx")
+	if err == nil || err.Error() != "Fireworks Nexus quota request failed" {
+		t.Fatalf("error = %v, want fixed error text", err)
+	}
+	if strings.Contains(err.Error(), "upstream returned status") || strings.Contains(err.Error(), "502") {
+		t.Fatalf("error leaked the raw management error: %q", err)
+	}
+	assertNoNexusSecrets(t, err.Error())
+}
+
+func TestBuildUsageNativeKeyPaceSample(t *testing.T) {
+	saved := paceStore
+	paceStore = newPaceHistory()
+	t.Cleanup(func() { paceStore = saved })
+
+	f := newNexusFixture(t)
+	f.buildUsage(t)
+	if got := len(paceStore.samples("codex-idx", "rolling-window")); got != 1 {
+		t.Fatalf("codex-idx rolling-window pace samples = %d, want 1", got)
+	}
+	if got := len(paceStore.samples("codex-idx", "monthly")); got != 1 {
+		t.Fatalf("codex-idx monthly pace samples = %d, want 1", got)
+	}
 }
 
 func TestBuildUsageNativeKeysAfterOpenCodeGo(t *testing.T) {
@@ -862,7 +1127,7 @@ func TestFireworksNexusProviderFailures(t *testing.T) {
 			f := newNexusFixture(t)
 			f.setStep("codex-idx", tc.step, func(resp *apiCallResponse) { resp.StatusCode = http.StatusUnauthorized })
 			cfg := f.config(t)
-			groups, err := fetchFireworksNexusQuotaForTest(t, cfg, "codex-idx")
+			groups, err := fetchFireworksNexusQuota(context.Background(), cfg, "codex-idx")
 			if err == nil || err.Error() != "provider API failed: 401" {
 				t.Fatalf("error = %v, want provider API failed: 401", err)
 			}
@@ -1065,9 +1330,4 @@ func TestFireworksNexusDoesNotLeakIdentifiersOnErrors(t *testing.T) {
 		t.Fatal("expected an error")
 	}
 	assertNoNexusSecrets(t, err.Error())
-}
-
-func fetchFireworksNexusQuotaForTest(t *testing.T, cfg pluginConfig, authIndex string) ([]quotaGroup, error) {
-	t.Helper()
-	return fetchFireworksNexusQuota(context.Background(), cfg, authIndex)
 }

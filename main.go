@@ -545,7 +545,7 @@ func handleUsage(st *pluginState, client authenticatedClient, query url.Values, 
 	}
 
 	// Waiters share the base and optional phases, plus a margin for assembly.
-	ctx, cancel := context.WithTimeout(context.Background(), baseQuotaBudget+weeklyBudget+time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), baseQuotaBudget+weeklyBudget+nativeBudget+time.Second)
 	defer cancel()
 
 	// Concurrent misses share one build; each caller then attaches its own
