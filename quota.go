@@ -270,7 +270,7 @@ func buildUsage(parent context.Context, cfg pluginConfig) (usageDocument, error)
 	}
 
 	doc.Accounts = append(doc.Accounts, collectOpenCodeGoAccounts(ctx, cfg, &routing, compat)...)
-	doc.Accounts = append(doc.Accounts, collectFireworksNexusAccounts(ctx, cfg, &routing)...)
+	doc.Accounts = append(doc.Accounts, collectNativeKeyAccounts(ctx, cfg, &routing, files, unsupported)...)
 
 	// Do not publish even the early observations of a truncated refresh.
 	if err := ctx.Err(); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/url"
@@ -25,6 +26,7 @@ type nexusKey struct {
 	BaseURL         string `json:"base-url"`
 	AuthIndex       string `json:"auth_index"`
 	LegacyAuthIndex string `json:"auth-index"`
+	Disabled        bool   `json:"disabled"`
 }
 
 type nexusGroup struct {
@@ -32,11 +34,6 @@ type nexusGroup struct {
 	BaseURL  string     `json:"base-url"`
 	Disabled bool       `json:"disabled"`
 	Keys     []nexusKey `json:"keys"`
-}
-
-type nexusConnection struct {
-	authIndex string
-	disabled  bool
 }
 
 var nexusUserNamePattern = regexp.MustCompile(`^accounts/[^/\s?#%]+/users/[^/\s?#%]+$`)
@@ -58,27 +55,6 @@ func fireworksNexusIsAPIBase(baseURL string) bool {
 	return true
 }
 
-func nexusConnections(groups []nexusGroup) []nexusConnection {
-	var connections []nexusConnection
-	for _, group := range groups {
-		for _, key := range group.Keys {
-			base := group.BaseURL
-			if strings.TrimSpace(key.BaseURL) != "" {
-				base = key.BaseURL
-			}
-			if !fireworksNexusIsAPIBase(base) {
-				continue
-			}
-			authIndex := strings.TrimSpace(firstNonEmpty(key.AuthIndex, key.LegacyAuthIndex))
-			if authIndex == "" {
-				continue
-			}
-			connections = append(connections, nexusConnection{authIndex: authIndex, disabled: group.Disabled})
-		}
-	}
-	return connections
-}
-
 func fetchNexusGroups(ctx context.Context, cfg pluginConfig) (codex, claude []nexusGroup) {
 	if err := cfg.getManagementJSON(ctx, "", "/config/api-keys/codex", &codex, nil); err != nil {
 		codex = nil
@@ -89,58 +65,94 @@ func fetchNexusGroups(ctx context.Context, cfg pluginConfig) (codex, claude []ne
 	return codex, claude
 }
 
-func collectFireworksNexusAccounts(ctx context.Context, cfg pluginConfig, routing *routingSnapshot) []usageAccount {
+// collectNativeKeyAccounts lists every Codex and Claude native key connection
+// as its own account, in configuration order: codex groups first, then claude.
+// A connection whose base URL targets Fireworks Nexus is supported and reads
+// its own quota; any other connection is listed as unsupported.
+func collectNativeKeyAccounts(ctx context.Context, cfg pluginConfig, routing *routingSnapshot, files []authFile, unsupported map[string]bool) []usageAccount {
 	codexGroups, claudeGroups := fetchNexusGroups(ctx, cfg)
-	connections := append(nexusConnections(codexGroups), nexusConnections(claudeGroups)...)
-	if len(connections) == 0 {
-		return nil
-	}
-
-	selected := -1
-	for i, connection := range connections {
-		if !connection.disabled {
-			selected = i
-			break
+	seen := make(map[string]bool)
+	for _, file := range files {
+		if authIndex := strings.TrimSpace(file.AuthIndex); authIndex != "" {
+			seen[authIndex] = true
 		}
 	}
-	if selected < 0 {
-		return []usageAccount{{
-			Provider:  fireworksNexusProvider,
-			Account:   fireworksNexusProvider,
-			Label:     fireworksNexusProvider,
-			Status:    "disabled",
-			Disabled:  true,
-			Supported: true,
-			Groups:    []quotaGroup{},
-		}}
-	}
 
-	connection := connections[selected]
-	if _, found := routing.inputs[connection.authIndex]; !found {
-		routing.inputs[connection.authIndex] = routingInput{id: connection.authIndex, weight: 1}
-	}
+	var accounts []usageAccount
+	accounts = append(accounts, collectNativeKeyGroups(ctx, cfg, routing, seen, unsupported, codexGroups, "codex-api-key")...)
+	accounts = append(accounts, collectNativeKeyGroups(ctx, cfg, routing, seen, unsupported, claudeGroups, "claude-api-key")...)
+	return accounts
+}
 
-	account := usageAccount{
-		Provider:  fireworksNexusProvider,
-		Account:   fireworksNexusProvider,
-		Label:     fireworksNexusProvider,
-		AuthIndex: connection.authIndex,
-		Status:    "active",
-		Supported: true,
-		Groups:    []quotaGroup{},
-	}
+func collectNativeKeyGroups(ctx context.Context, cfg pluginConfig, routing *routingSnapshot, seen map[string]bool, unsupported map[string]bool, groups []nexusGroup, fallbackProvider string) []usageAccount {
+	var accounts []usageAccount
+	for _, group := range groups {
+		totalKeys := len(group.Keys)
+		for i, key := range group.Keys {
+			authIndex := strings.TrimSpace(firstNonEmpty(key.AuthIndex, key.LegacyAuthIndex))
+			if authIndex == "" || seen[authIndex] {
+				continue
+			}
+			seen[authIndex] = true
 
-	// The codex and claude native groups are configured with the same Fireworks
-	// Nexus API token. Reading the second connection would report the same
-	// subscription twice, so only the first enabled one is read.
-	groups, err := fetchFireworksNexusQuota(ctx, cfg, connection.authIndex)
-	if err != nil {
-		account.Error = err.Error()
-	} else {
-		account.Groups = groups
-		account.observation.at = time.Now()
+			base := group.BaseURL
+			if strings.TrimSpace(key.BaseURL) != "" {
+				base = key.BaseURL
+			}
+			provider := fallbackProvider
+			supported := false
+			if fireworksNexusIsAPIBase(base) {
+				provider = fireworksNexusProvider
+				supported = true
+			} else {
+				unsupported[provider] = true
+			}
+
+			label := provider
+			if name := strings.TrimSpace(group.Name); name != "" {
+				label = maskEmail(name)
+			}
+			if totalKeys > 1 {
+				label = fmt.Sprintf("%s#%d", label, i+1)
+			}
+
+			if _, found := routing.inputs[authIndex]; !found {
+				routing.inputs[authIndex] = routingInput{id: authIndex, weight: 1}
+			}
+
+			account := usageAccount{
+				Provider:  provider,
+				Account:   label,
+				Label:     label,
+				AuthIndex: authIndex,
+				Status:    "active",
+				Supported: supported,
+				Groups:    []quotaGroup{},
+			}
+			if group.Disabled || key.Disabled {
+				account.Status = "disabled"
+				account.Disabled = true
+				accounts = append(accounts, account)
+				continue
+			}
+			if !supported {
+				accounts = append(accounts, account)
+				continue
+			}
+
+			// Native connections publish live readings only, without a
+			// history key.
+			quotaGroups, err := fetchFireworksNexusQuota(ctx, cfg, authIndex)
+			if err != nil {
+				account.Error = err.Error()
+			} else {
+				account.Groups = quotaGroups
+				account.observation.at = time.Now()
+			}
+			accounts = append(accounts, account)
+		}
 	}
-	return []usageAccount{account}
+	return accounts
 }
 
 func nexusHeaderValue(header http.Header, name string) string {

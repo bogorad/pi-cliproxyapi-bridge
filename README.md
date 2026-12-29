@@ -473,22 +473,31 @@ and applies any per-key `proxy-url`.
 
 ### Fireworks Nexus quota
 
-The bridge discovers Fireworks Nexus subscriptions from the native key groups
-`GET /v8/management/config/api-keys/codex` and
-`GET /v8/management/config/api-keys/claude`. A connection is Nexus when its
-effective base URL (a key may override the group `base-url`) is
-`https://api.fireworks.ai` (https, that host, no user info, no port other than
-443). The codex list is checked before the claude list, and the first enabled
-connection with an auth index is used.
+The bridge lists every connection in the native key groups
+`GET /v8/management/config/api-keys/codex` (OpenAI Responses) and
+`GET /v8/management/config/api-keys/claude` (Anthropic Messages), in
+configuration order: codex groups first, then claude groups. Each key with an
+auth index is its own account. A connection whose effective base URL (a key may
+override the group `base-url`) is `https://api.fireworks.ai` (https, that host,
+no user info, no port other than 443) is a `fireworks-nexus` account, supported
+with its own quota read through its own auth index. Connections that share a
+token or subscription are still listed separately.
 
-Both native groups are configured with the same Fireworks Nexus API token, so
-the bridge reads only that first connection and reports the subscription once.
-If Nexus connections exist but all are disabled, the account is reported as
-disabled without a request; if there is no Nexus connection, no account is
-added.
+Any other native connection is listed with provider `codex-api-key` or
+`claude-api-key`, `supported: false`, no groups and no provider request, and its
+provider name is added to `unsupportedProviders`. These provider names never use
+`codex` or `claude`, so clients that derive the login fleet from those providers
+are unaffected. If the credential files already list an auth index, or an
+earlier native key already used it, the repeated auth index is skipped.
 
-The quota read uses three GET requests through the management `/api-call`
-passthrough with `$TOKEN$`:
+Account and Label are the group `name` through `maskEmail`, with `#1`, `#2`
+appended when a group has more than one key; without a group name the provider
+name is used. A disabled group or key is listed as a disabled account without a
+request. A failure on one connection stays on that account and the other
+accounts keep their groups.
+
+For each enabled `fireworks-nexus` connection, the quota read uses three GET
+requests through the management `/api-call` passthrough with `$TOKEN$`:
 
 1. `GET /verifyApiKey` returns `x-fireworks-account-id` and
    `x-fireworks-developer-email` in the response headers.
